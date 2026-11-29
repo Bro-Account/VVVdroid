@@ -144,6 +144,21 @@ object CatalogDb {
         val folderPath: String,
     )
 
+    /** Tags stored by the desktop catalog scanner in FILES_AUDIO_METADATA. */
+    data class AudioMetadata(
+        val title: String?,
+        val artist: String?,
+        val album: String?,
+        val year: Int?,
+        val comment: String?,
+        val number: Int?,
+        val genre: String?,
+        val bitrate: Int?,
+        val sampleRate: Int?,
+        val channels: Int?,
+        val lengthSeconds: Int?,
+    )
+
     private external fun nativeQuery(handle: Long, sql: String): Array<Array<String?>>
 
     /** Generic string query (see nativeQuery); SQL is built only from ids. */
@@ -237,6 +252,41 @@ object CatalogDb {
         ).associate { row ->
             row[0]!!.toLong() to (row[1]?.toLongOrNull() ?: 0L)
         }
+
+    /** Audio tags for [fileId], or null when the catalog has no metadata row.
+     *  Zero numeric values mean "not recorded" except length, which the
+     *  desktop dialog always displays. */
+    fun audioMetadata(handle: Long, fileId: Long): AudioMetadata? {
+        val row = query(
+            handle,
+            "SELECT TRACK_TITLE, TRACK_ARTIST, TRACK_ALBUM, " +
+                    "CAST(TRACK_YEAR AS VARCHAR(20)), TRACK_COMMENT, " +
+                    "CAST(TRACK_NUMBER AS VARCHAR(20)), TRACK_GENRE, " +
+                    "CAST(TRACK_BITRATE AS VARCHAR(20)), " +
+                    "CAST(TRACK_SAMPLE_RATE AS VARCHAR(20)), " +
+                    "CAST(TRACK_CHANNELS AS VARCHAR(20)), " +
+                    "CAST(TRACK_LENGTH AS VARCHAR(20)) " +
+                    "FROM FILES_AUDIO_METADATA WHERE FILE_ID = $fileId"
+        ).firstOrNull() ?: return null
+
+        fun text(index: Int): String? = row[index]?.takeIf { it.isNotBlank() }
+        fun number(index: Int): Int? = row[index]?.toIntOrNull()
+        fun nonzero(index: Int): Int? = number(index)?.takeIf { it != 0 }
+
+        return AudioMetadata(
+            title = text(0),
+            artist = text(1),
+            album = text(2),
+            year = nonzero(3),
+            comment = text(4),
+            number = nonzero(5),
+            genre = text(6),
+            bitrate = nonzero(7),
+            sampleRate = nonzero(8),
+            channels = nonzero(9),
+            lengthSeconds = number(10),
+        )
+    }
 
     /**
      * All PATHS rows keyed by id. Loaded once per search: 4k paths for the

@@ -25,8 +25,10 @@ import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -264,6 +266,36 @@ private fun formatSize(bytes: Long): String {
     return String.format(Locale.getDefault(), "%.1f %s", value, units[unit])
 }
 
+/** Track length as m:ss or h:mm:ss, matching the desktop's compact display. */
+private fun formatDuration(seconds: Int): String {
+    val s = seconds.coerceAtLeast(0)
+    val h = s / 3600
+    val m = (s % 3600) / 60
+    val sec = s % 60
+    return if (h > 0) {
+        String.format(Locale.getDefault(), "%d:%02d:%02d", h, m, sec)
+    } else {
+        String.format(Locale.getDefault(), "%d:%02d", m, sec)
+    }
+}
+
+/** Audio tag rows shared by the browse and search info dialogs. */
+@Composable
+private fun AudioMetadataRows(metadata: CatalogDb.AudioMetadata?) {
+    val m = metadata ?: return
+    m.channels?.let { Text("Channels: $it") }
+    m.sampleRate?.let { Text("Sample rate: $it") }
+    m.bitrate?.let { Text("Bitrate: $it") }
+    m.lengthSeconds?.let { Text("Length: ${formatDuration(it)}") }
+    m.genre?.let { Text("Genre: $it") }
+    m.number?.let { Text("Number: $it") }
+    m.comment?.let { Text("Comment: $it") }
+    m.year?.let { Text("Year: $it") }
+    m.title?.let { Text("Title: $it") }
+    m.album?.let { Text("Album: $it") }
+    m.artist?.let { Text("Artist: $it") }
+}
+
 /** Copies [source] to [dest], reporting progress at most every 32 MB. */
 private fun copyWithProgress(
     source: File,
@@ -382,6 +414,7 @@ private fun App(
         mutableMapOf<Pair<Long, Long>, List<CatalogDb.Entry>>()
     }
     var fileInfo by remember { mutableStateOf<CatalogDb.Entry?>(null) }
+    var fileAudio by remember { mutableStateOf<CatalogDb.AudioMetadata?>(null) }
 
     // search state: [searchOpen] shows the search screen, [searchQuery] is the
     // term whose results are on screen
@@ -426,6 +459,7 @@ private fun App(
         crumbs = emptyList()
         entries = emptyList()
         fileInfo = null
+        fileAudio = null
         searchOpen = false
         searchQuery = null
         searchHits = emptyList()
@@ -796,6 +830,20 @@ private fun App(
         }
         searchLoading = false
         if (found != null) searchHits = found
+    }
+
+    // Audio tags are loaded only when an info dialog is open. A missing row
+    // is normal for non-audio files and for catalogs scanned without tags.
+    val infoFileId = fileInfo?.id ?: searchHitInfo?.id
+    LaunchedEffect(handle, infoFileId) {
+        fileAudio = null
+        val h = handle
+        if (h == null || infoFileId == null) return@LaunchedEffect
+        fileAudio = try {
+            withContext(Dispatchers.IO) { CatalogDb.audioMetadata(h, infoFileId) }
+        } catch (_: Throwable) {
+            null
+        }
     }
 
     BackHandler(enabled = settingsOpen || crumbs.isNotEmpty() || searchOpen) {
@@ -1301,7 +1349,12 @@ private fun App(
                     },
                     title = { Text("Copy this catalog?") },
                     text = {
-                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Column(
+                            modifier = Modifier
+                                .heightIn(max = 420.dp)
+                                .verticalScroll(rememberScrollState()),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
                             Text(
                                 "This app hands the file over as a stream, not as a " +
                                         "file path. Firebird can only open real files, so " +
@@ -1342,7 +1395,12 @@ private fun App(
                     onDismissRequest = { searchHitInfo = null },
                     title = { Text(f.name) },
                     text = {
-                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Column(
+                            modifier = Modifier
+                                .heightIn(max = 420.dp)
+                                .verticalScroll(rememberScrollState()),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
                             f.size?.let { Text("Size: ${formatSize(it)}") }
                             f.date?.takeIf { it.isNotBlank() }?.let { Text("Modified: $it") }
                             f.ext?.let { Text("Extension: $it") }
@@ -1352,6 +1410,7 @@ private fun App(
                                     .joinToString(" / ") + " / " + f.name,
                                 fontSize = 12.sp,
                             )
+                            AudioMetadataRows(fileAudio)
                         }
                     },
                     confirmButton = {
@@ -1365,7 +1424,12 @@ private fun App(
                     onDismissRequest = { fileInfo = null },
                     title = { Text(f.name) },
                     text = {
-                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Column(
+                            modifier = Modifier
+                                .heightIn(max = 420.dp)
+                                .verticalScroll(rememberScrollState()),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
                             f.size?.let { Text("Size: ${formatSize(it)}") }
                             f.date?.takeIf { it.isNotBlank() }?.let { Text("Modified: $it") }
                             f.ext?.let { Text("Extension: $it") }
@@ -1374,6 +1438,7 @@ private fun App(
                                         " / " + f.name,
                                 fontSize = 12.sp,
                             )
+                            AudioMetadataRows(fileAudio)
                         }
                     },
                     confirmButton = {
