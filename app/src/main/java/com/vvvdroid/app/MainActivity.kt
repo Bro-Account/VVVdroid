@@ -364,6 +364,22 @@ private fun AudioMetadataRows(metadata: CatalogDb.AudioMetadata?) {
     m.artist?.let { Text("Artist: $it") }
 }
 
+/** Persistent, non-blocking explanation when broad storage access is off. */
+@Composable
+private fun StorageAccessWarning(hasAccess: Boolean, catalogOpen: Boolean) {
+    if (hasAccess) return
+    Text(
+        if (catalogOpen) {
+            "Storage access is off. This catalog remains attached and readable; " +
+                    "reopening it may require access."
+        } else {
+            "Storage access is off. Pick… still works; manual paths need access."
+        },
+        color = MaterialTheme.colorScheme.error,
+        fontSize = 12.sp,
+    )
+}
+
 /** Copies [source] to [dest], reporting progress at most every 32 MB. */
 private fun copyWithProgress(
     source: File,
@@ -452,6 +468,7 @@ private fun App(
     onViewConsumed: () -> Unit = {},
 ) {
     var hasAllFiles by remember { mutableStateOf(hasStorageAccess(activity)) }
+    var explainStorageAccess by remember { mutableStateOf(false) }
     val recentPrefs = remember {
         activity.getSharedPreferences(RECENT_PREFS, Context.MODE_PRIVATE)
     }
@@ -513,20 +530,38 @@ private fun App(
     // the Settings screens are launched with plain startActivity (no result),
     // so returning from them only surfaces as an ON_RESUME here.
     val lifecycleOwner = LocalLifecycleOwner.current
+    val currentHandle by rememberUpdatedState(handle)
+    val currentHasAccess by rememberUpdatedState(hasAllFiles)
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 val granted = hasStorageAccess(activity)
-                if (granted != hasAllFiles) {
-                    hasAllFiles = granted
-                    status = if (granted) "Storage access granted."
-                    else "Storage access was revoked — \"All files access\" is " +
-                            "required to open catalog files where they are stored."
+                val changed = granted != currentHasAccess
+                hasAllFiles = granted
+                if (changed) {
+                    status = when {
+                        granted -> "Storage access granted."
+                        currentHandle != null ->
+                            "Storage access was revoked. The open catalog remains " +
+                                    "attached; reopen it after restoring access."
+                        else ->
+                            "Storage access is off. Use Pick… to open through the " +
+                                    "system file picker, or grant access for manual paths."
+                    }
                 }
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    val requestReadPermission = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) {
+        val granted = hasStorageAccess(activity)
+        hasAllFiles = granted
+        status = if (granted) "Storage access granted."
+        else "Read permission denied. Pick… still works through the system file picker."
     }
 
     fun resetBrowse() {
@@ -760,6 +795,12 @@ private fun App(
     fun startOpen(path: String, mode: String) {
         if (copying) {
             status = "A copy is still in progress — please wait."
+            return
+        }
+        if (!hasAllFiles) {
+            status = "Storage access is required for manual paths. Use Pick… " +
+                    "or grant access."
+            explainStorageAccess = true
             return
         }
         val file = File(path)
@@ -1043,17 +1084,15 @@ private fun App(
                         }
 
                         if (!hasAllFiles) {
-                            Button(onClick = {
-                                if (!requestStorageAccess(activity)) {
-                                    status = "Could not open the settings screen. Grant access " +
-                                            "manually: Settings → search \"All files access\"."
-                                }
-                            }) { Text("Grant storage access (All files)") }
+                            Button(onClick = { explainStorageAccess = true }) {
+                                Text("Grant storage access")
+                            }
                             Text(
-                                "Catalog files are opened directly where they are stored. " +
-                                        "\"All files access\" lets the app read them in place; " +
-                                        "read-only catalogs are never modified. A read-write " +
-                                        "catalog is opened as a private copy by default."
+                                "Pick… works without this permission through the system " +
+                                        "file picker. \"All files access\" is only needed to " +
+                                        "type full paths or let file managers open catalogs " +
+                                        "in place. Read-only catalogs are never modified; " +
+                                        "read-write catalogs use a private copy by default."
                             )
                         }
 
@@ -1088,6 +1127,13 @@ private fun App(
                             label = { Text("Catalog file (.vvv)") },
                             modifier = Modifier.fillMaxWidth(),
                         )
+                        if (!hasAllFiles) {
+                            Text(
+                                "Manual paths need storage access. Use Pick… instead.",
+                                color = MaterialTheme.colorScheme.error,
+                                fontSize = 12.sp,
+                            )
+                        }
 
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             OutlinedButton(onClick = {
@@ -1152,6 +1198,8 @@ private fun App(
                                 onClick = { runSearch() },
                             ) { Text("Search") }
                         }
+
+                        StorageAccessWarning(hasAllFiles, catalogOpen = true)
 
                         val term = searchQuery
                         when {
@@ -1258,6 +1306,7 @@ private fun App(
                             maxLines = 3,
                             overflow = TextOverflow.Ellipsis,
                         )
+                        StorageAccessWarning(hasAllFiles, catalogOpen = true)
 
                         if (volumes.isEmpty()) {
                             Text("This catalog has no volumes.")
@@ -1342,6 +1391,8 @@ private fun App(
                         )
                     }
 
+                    StorageAccessWarning(hasAllFiles, catalogOpen = true)
+
                     if (entriesLoading) {
                         LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
                     } else if (entries.isEmpty()) {
@@ -1398,6 +1449,44 @@ private fun App(
                         else "Catalog closed."
                     }) { Text("Close catalog") }
                 }
+            }
+
+            if (explainStorageAccess) {
+                AlertDialog(
+                    onDismissRequest = { explainStorageAccess = false },
+                    title = { Text("Allow storage access?") },
+                    text = {
+                        Text(
+                            "VVVdroid normally opens catalogs directly where they are " +
+                                    "stored. On Android 11 and newer this opens the " +
+                                    "\"All files access\" setting; on older versions it " +
+                                    "requests read permission.\n\n" +
+                                    "Read-only catalogs are never modified. You can also " +
+                                    "skip this and use Pick… through the system file " +
+                                    "picker; stream-only selections are copied temporarily."
+                        )
+                    },
+                    confirmButton = {
+                        Button(onClick = {
+                            explainStorageAccess = false
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                                if (!requestStorageAccess(activity)) {
+                                    status = "Could not open Settings. Grant access manually: " +
+                                            "Settings → search \"All files access\"."
+                                }
+                            } else {
+                                requestReadPermission.launch(
+                                    Manifest.permission.READ_EXTERNAL_STORAGE
+                                )
+                            }
+                        }) { Text("Continue") }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { explainStorageAccess = false }) {
+                            Text("Not now")
+                        }
+                    },
+                )
             }
 
             val promptPath = rwPromptPath
