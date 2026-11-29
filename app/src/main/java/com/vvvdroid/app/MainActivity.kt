@@ -48,6 +48,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -903,6 +904,8 @@ private fun App(
             withContext(Dispatchers.IO) {
                 CatalogDb.entries(h, key.first, key.second, includeFolderSizes = showFolderSizes)
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Throwable) {
             activity.runOnUiThread { status = "Listing failed: ${e.message}" }
             null
@@ -927,6 +930,8 @@ private fun App(
         searchHits = emptyList()
         val found = try {
             withContext(Dispatchers.IO) { CatalogDb.search(h, q, SEARCH_LIMIT) }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Throwable) {
             activity.runOnUiThread { status = "Search failed: ${e.message}" }
             null
@@ -944,6 +949,8 @@ private fun App(
         if (h == null || infoFileId == null) return@LaunchedEffect
         fileAudio = try {
             withContext(Dispatchers.IO) { CatalogDb.audioMetadata(h, infoFileId) }
+        } catch (e: CancellationException) {
+            throw e
         } catch (_: Throwable) {
             null
         }
