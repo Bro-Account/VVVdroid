@@ -1,12 +1,30 @@
 package com.vvvdroid.app
 
+import android.util.Log
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.asCoroutineDispatcher
+import java.util.concurrent.Executors
+
 /**
  * JNI bridge to the Firebird C API (libfbclient.so).
  *
  * Catalogs are attached with read-only transactions, so no garbage
  * collection or record-version writes are triggered by us.
+ *
+ * Firebird attachments and their transaction are not safe for concurrent
+ * calls. Every database operation therefore runs on one worker. A close is
+ * queued behind any query already running: cancelling a Kotlin coroutine
+ * cannot interrupt a native Firebird call, so detaching immediately would
+ * race that call and could leave it using a freed native handle.
  */
 object CatalogDb {
+
+    private val dbExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "VVVdroid-db").apply { isDaemon = true }
+    }
+
+    /** Dispatcher for calls that use an attached catalog handle. */
+    val dispatcher: CoroutineDispatcher = dbExecutor.asCoroutineDispatcher()
 
     data class Volume(
         val id: Long,
@@ -46,9 +64,66 @@ object CatalogDb {
         System.loadLibrary("vvvdroid")
     }
 
-    /** Opens a catalog read-only. Throws IllegalStateException on failure. */
+    data class OpenedCatalog(
+        val handle: Long,
+        val version: String,
+        val readOnly: Boolean,
+        val volumes: List<Volume>,
+    )
+
+    /**
+     * Opens and initializes a catalog on [dispatcher]. The callback also runs
+     * there. Failures after attach close the native handle before reporting.
+     */
+    fun openCatalogAsync(
+        dbPath: String,
+        firebirdHome: String,
+        onOpened: (Result<OpenedCatalog>) -> Unit,
+    ) {
+        dbExecutor.execute {
+            var handle = 0L
+            try {
+                handle = openCatalog(dbPath, firebirdHome)
+                val opened = OpenedCatalog(
+                    handle = handle,
+                    version = dbVersion(handle),
+                    readOnly = dbReadOnly(handle),
+                    volumes = volumes(handle),
+                )
+                onOpened(Result.success(opened))
+            } catch (e: Throwable) {
+                if (handle != 0L) {
+                    try { closeCatalog(handle) } catch (closeError: Throwable) {
+                        Log.e("VVVdroid", "Could not close partially opened catalog", closeError)
+                    }
+                }
+                onOpened(Result.failure(e))
+            }
+        }
+    }
+
+    /**
+     * Detaches on [dispatcher], after earlier database calls have finished.
+     * [onClosed] runs only after the native handle and private copy are safe
+     * to release; it must not call back into an attached catalog.
+     */
+    fun closeCatalogAsync(handle: Long, onClosed: () -> Unit = {}) {
+        dbExecutor.execute {
+            try {
+                closeCatalog(handle)
+                onClosed()
+            } catch (e: Throwable) {
+                // Do not report success or delete a private copy if detach
+                // failed. Process teardown is the final native safety net.
+                Log.e("VVVdroid", "Could not close catalog", e)
+            }
+        }
+    }
+
+    /** Must be called on [dispatcher]. Throws IllegalStateException on failure. */
     external fun openCatalog(dbPath: String, firebirdHome: String): Long
 
+    /** Must be called on [dispatcher]. */
     external fun closeCatalog(handle: Long)
 
     /** Returns all volumes; each row = [id, name, description, physicalPath, catalogDate, lastUpdateDate]. */

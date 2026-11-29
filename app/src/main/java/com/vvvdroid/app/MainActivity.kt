@@ -49,37 +49,36 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.util.Locale
+import java.util.UUID
 
 class MainActivity : ComponentActivity() {
 
+    private data class ViewRequest(val id: Long, val uri: Uri)
+
     /** A catalog handed over by another app (ACTION_VIEW), consumed by the UI. */
-    private var pendingView by mutableStateOf<Uri?>(null)
+    private var pendingView by mutableStateOf<ViewRequest?>(null)
+    private var nextViewId = 0L
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        // A cold start may find a private copy left behind by a killed process;
-        // closing a catalog deletes it, this catches the unclean exit.
-        // A private catalog copy can only outlive the UI state through an
-        // unclean exit (process kill, or the system recreating the activity):
-        // rotation and theme changes are handled in-place (configChanges), so
-        // onCreate always means no catalog is attached and any leftover copy
-        // is orphaned. Deliberate closing deletes the copy immediately.
-        run {
-            val orphans = File(filesDir, "catalogs").listFiles() ?: return@run
-            for (f in orphans) if (f.name == "private-copy.vvv") f.delete()
+        // Only the first activity in this process may remove all private
+        // copies. A later activity can be a recreation while the previous
+        // composition is still queuing its asynchronous native close.
+        if (!cleanedOrphans) {
+            cleanedOrphans = true
+            val copies = File(filesDir, "catalogs").listFiles()
+            for (f in copies.orEmpty()) if (f.isFile) f.delete()
         }
-        // A VIEW intent is only new on a cold start: rotation and theme
-        // changes are handled in place, and a restored state means the intent
-        // was already consumed (the second catalog from a file manager arrives
-        // through onNewIntent instead).
-        if (savedInstanceState == null) pendingView = viewData(intent)
+        // A VIEW intent is only new on a cold start; subsequent files from a
+        // file manager arrive through onNewIntent.
+        if (savedInstanceState == null) pendingView = viewRequest(intent)
         // Debug/automation entry points (used by scripts/emulator-test.ps1):
         //   adb shell am start -n com.vvvdroid.app/.MainActivity \
         //       -e vvv.catalog /sdcard/Download/x.vvv -e vvv.mode auto
@@ -90,8 +89,11 @@ class MainActivity : ComponentActivity() {
                 autoPath = intent?.getStringExtra(EXTRA_CATALOG),
                 autoMode = intent?.getStringExtra(EXTRA_MODE) ?: MODE_AUTO,
                 autoSearch = intent?.getStringExtra(EXTRA_SEARCH),
-                viewUri = pendingView,
-                onViewConsumed = { pendingView = null },
+                viewUri = pendingView?.uri,
+                viewEventId = pendingView?.id ?: -1L,
+                onViewConsumed = { id ->
+                    if (pendingView?.id == id) pendingView = null
+                },
             )
         }
     }
@@ -99,13 +101,16 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        viewData(intent)?.let { pendingView = it }
+        viewRequest(intent)?.let { pendingView = it }
     }
 
-    private fun viewData(intent: Intent?): Uri? =
-        if (intent?.action == Intent.ACTION_VIEW) intent.data else null
+    private fun viewRequest(intent: Intent?): ViewRequest? {
+        val uri = intent?.takeIf { it.action == Intent.ACTION_VIEW }?.data ?: return null
+        return ViewRequest(nextViewId++, uri)
+    }
 
     companion object {
+        private var cleanedOrphans = false
         const val EXTRA_CATALOG = "vvv.catalog"
         const val EXTRA_MODE = "vvv.mode"
         const val EXTRA_SEARCH = "vvv.search"
@@ -465,8 +470,10 @@ private fun App(
     autoMode: String,
     autoSearch: String? = null,
     viewUri: Uri? = null,
-    onViewConsumed: () -> Unit = {},
+    viewEventId: Long = -1L,
+    onViewConsumed: (Long) -> Unit = {},
 ) {
+    val scope = rememberCoroutineScope()
     var hasAllFiles by remember { mutableStateOf(hasStorageAccess(activity)) }
     var explainStorageAccess by remember { mutableStateOf(false) }
     val recentPrefs = remember {
@@ -476,7 +483,11 @@ private fun App(
     var dbPath by remember {
         mutableStateOf(recent.firstOrNull { it.path != null }?.path.orEmpty())
     }
+    var catalogName by remember { mutableStateOf("") }
     var handle by remember { mutableStateOf<Long?>(null) }
+    // Invalidates an open whose worker finishes after Close, Back or a new
+    // file-manager intent. Only the newest request may publish a handle.
+    var openGeneration by remember { mutableStateOf(0L) }
     var status by remember { mutableStateOf("No catalog open.") }
     var volumes by remember { mutableStateOf<List<CatalogDb.Volume>>(emptyList()) }
 
@@ -573,6 +584,8 @@ private fun App(
         searchQuery = null
         searchHits = emptyList()
         searchHitInfo = null
+        entriesLoading = false
+        searchLoading = false
     }
 
     fun closeSearch() {
@@ -584,6 +597,7 @@ private fun App(
         searchQuery = null
         searchHits = emptyList()
         searchText = ""
+        searchLoading = false
     }
 
     fun runSearch() {
@@ -607,83 +621,126 @@ private fun App(
         if (path != null) dbPath = path
     }
 
-    /** Closes the catalog; a private copy is deleted. Returns true if removed. */
-    fun closeOpen(): Boolean {
-        var deletedCopy = false
-        handle?.let { h -> try { CatalogDb.closeCatalog(h) } catch (_: Throwable) {} }
+    /**
+     * Invalidates the UI handle immediately, then detaches on the database
+     * worker. A native query already in progress finishes before detach; the
+     * private copy is deleted only afterwards. This also runs when Back
+     * destroys the activity, without blocking the main thread.
+     */
+    fun closeOpen() {
+        openGeneration++
+        val h = handle
+        val copy = openCopyPath
         handle = null
+        openCopyPath = null
+        catalogName = ""
         volumes = emptyList()
         streamPrompt = null
+        rwPromptPath = null
         copyPromptPath = null
         copyPromptError = ""
+        if (copy != null && dbPath == copy) dbPath = ""
 
-        val copy = openCopyPath
-        if (copy != null) {
-            val f = File(copy)
-            if (f.exists()) deletedCopy = f.delete()
-            openCopyPath = null
-            if (dbPath == copy) dbPath = ""
-        }
+        val removeCopy = { if (copy != null) File(copy).delete() }
+        if (h != null) CatalogDb.closeCatalogAsync(h, removeCopy)
+        else removeCopy()
         resetBrowse()
-        return deletedCopy
     }
 
-    fun openInPlace(path: String, privateCopy: Boolean) {
-        try {
-            val fbHome = ensureFirebirdHome(activity)
-            handle = CatalogDb.openCatalog(path, fbHome)
-            val ver = CatalogDb.dbVersion(handle!!)
-            val readOnly = CatalogDb.dbReadOnly(handle!!)
-            volumes = CatalogDb.volumes(handle!!)
-            openCopyPath = if (privateCopy) path else null
-            resetBrowse()
-            status = when {
-                readOnly ->
-                    "Open. Schema version $ver — catalog is flagged read-only; " +
-                            "the file is never modified."
-                privateCopy ->
-                    "Open (private copy). Schema version $ver — the original " +
-                            "catalog is untouched; the copy is deleted on close."
-                else ->
-                    "Open. Schema version $ver — WARNING: read-write catalog opened " +
-                            "in place; the engine may modify it and trigger a re-sync."
-            }
-            if (!privateCopy) recordRecent(path, null, File(path).name)
+    // Composition disposal is the normal Back/finish path. Without this,
+    // finishing the Activity leaves its raw native handle attached while the
+    // process stays cached, and a later Activity cannot recover that handle.
+    val currentCloseOpen by rememberUpdatedState(::closeOpen)
+    DisposableEffect(Unit) {
+        onDispose { currentCloseOpen() }
+    }
+
+    fun openInPlace(
+        path: String,
+        privateCopy: Boolean,
+        displayName: String = File(path).name,
+        onOpened: () -> Unit = {},
+    ) {
+        val generation = ++openGeneration
+        val fbHome = try {
+            ensureFirebirdHome(activity)
         } catch (e: Throwable) {
-            // A failure after attach (e.g. while reading SERVICE) must not
-            // leave a half-open native handle behind.
-            handle?.let { h -> try { CatalogDb.closeCatalog(h) } catch (_: Throwable) {} }
-            handle = null
-            volumes = emptyList()
-            if (privateCopy) {
-                // A copy that cannot be opened is useless; remove it now
-                // instead of leaving it until the next start.
-                File(path).takeIf { it.exists() }?.delete()
-                if (dbPath == path) dbPath = ""
-            }
-            val detail = e.message.orEmpty()
-            val inUse = detail.contains("in use", ignoreCase = true) ||
-                    detail.contains("lock", ignoreCase = true) ||
-                    detail.contains("shared", ignoreCase = true)
-            status = if (inUse) {
-                "The catalog may be open in another program. Close it " +
-                        "there and try again. ($detail)"
-            } else {
-                "Open failed: $detail"
-            }
-            // Copying is a fallback for storage/provider failures, not for a
-            // catalog another process is actively using (that copy could be
-            // inconsistent).
-            if (!privateCopy && !inUse && File(path).isFile) {
-                copyPromptError = detail
-                copyPromptPath = path
+            status = "Open failed: ${e.message}"
+            if (privateCopy) File(path).delete()
+            return
+        }
+        status = "Opening ${File(path).name}…"
+        // Reset before the asynchronous open: a launch-intent search may
+        // already be waiting for the new handle and must survive completion.
+        resetBrowse()
+        CatalogDb.openCatalogAsync(path, fbHome) { result ->
+            activity.runOnUiThread {
+                val opened = result.getOrNull()
+                val stale = generation != openGeneration ||
+                        activity.isFinishing || activity.isDestroyed
+                if (stale) {
+                    if (opened != null) {
+                        CatalogDb.closeCatalogAsync(opened.handle) {
+                            if (privateCopy) File(path).delete()
+                        }
+                    } else if (privateCopy) {
+                        File(path).delete()
+                    }
+                    return@runOnUiThread
+                }
+
+                if (opened != null) {
+                    handle = opened.handle
+                    openCopyPath = if (privateCopy) path else null
+                    catalogName = displayName
+                    volumes = opened.volumes
+                    status = when {
+                        opened.readOnly ->
+                            "Open. Schema version ${opened.version} — catalog is flagged " +
+                                    "read-only; the file is never modified."
+                        privateCopy ->
+                            "Open (private copy). Schema version ${opened.version} — the " +
+                                    "original catalog is untouched; the copy is deleted on close."
+                        else ->
+                            "Open. Schema version ${opened.version} — WARNING: read-write " +
+                                    "catalog opened in place; the engine may modify it and " +
+                                    "trigger a re-sync."
+                    }
+                    if (!privateCopy) recordRecent(path, null, File(path).name)
+                    else onOpened()
+                } else {
+                    volumes = emptyList()
+                    if (privateCopy) {
+                        File(path).delete()
+                        if (dbPath == path) dbPath = ""
+                    }
+                    val detail = result.exceptionOrNull()?.message.orEmpty()
+                    val inUse = detail.contains("in use", ignoreCase = true) ||
+                            detail.contains("lock", ignoreCase = true) ||
+                            detail.contains("shared", ignoreCase = true)
+                    status = if (inUse) {
+                        "The catalog may be open in another program. Close it " +
+                                "there and try again. ($detail)"
+                    } else {
+                        "Open failed: $detail"
+                    }
+                    // Copying is a fallback for storage/provider failures, not
+                    // for a catalog another process is actively using.
+                    if (!privateCopy && !inUse && File(path).isFile) {
+                        copyPromptError = detail
+                        copyPromptPath = path
+                    }
+                }
             }
         }
     }
 
     fun beginCopy(path: String) {
         val src = File(path)
-        val dest = File(File(activity.filesDir, "catalogs"), "private-copy.vvv")
+        val dest = File(
+            File(activity.filesDir, "catalogs"),
+            "private-copy-${UUID.randomUUID()}.vvv",
+        )
         dest.parentFile?.mkdirs()
         val need = src.length() + (16L shl 20)
         if (dest.parentFile!!.usableSpace < need) {
@@ -699,6 +756,7 @@ private fun App(
             return
         }
 
+        val generation = openGeneration
         copying = true
         copyPercent = 0
         status = "Copying ${formatSize(src.length())} to app storage… this copy " +
@@ -708,21 +766,39 @@ private fun App(
                 copyWithProgress(src, dest) { done, total ->
                     val pct = if (total > 0) ((done * 100) / total).toInt() else 0
                     activity.runOnUiThread {
-                        copyPercent = pct
-                        status = "Copying to app storage… $pct%"
+                        if (generation == openGeneration && !activity.isFinishing &&
+                            !activity.isDestroyed
+                        ) {
+                            copyPercent = pct
+                            status = "Copying to app storage… $pct%"
+                        }
                     }
                 }
                 activity.runOnUiThread {
+                    if (generation != openGeneration || activity.isFinishing ||
+                        activity.isDestroyed
+                    ) {
+                        dest.delete()
+                        return@runOnUiThread
+                    }
                     copying = false
                     dbPath = dest.absolutePath
-                    openInPlace(dest.absolutePath, privateCopy = true)
-                    if (handle != null) recordRecent(src.path, null, src.name)
+                    openInPlace(
+                        dest.absolutePath,
+                        privateCopy = true,
+                        displayName = src.name,
+                        onOpened = { recordRecent(src.path, null, src.name) },
+                    )
                 }
             } catch (e: Throwable) {
                 dest.delete()
                 activity.runOnUiThread {
-                    copying = false
-                    status = "Copy failed: ${e.message}"
+                    if (generation == openGeneration && !activity.isFinishing &&
+                        !activity.isDestroyed
+                    ) {
+                        copying = false
+                        status = "Copy failed: ${e.message}"
+                    }
                 }
             }
         }.start()
@@ -736,7 +812,10 @@ private fun App(
             status = "A copy is still in progress — please wait."
             return
         }
-        val dest = File(File(activity.filesDir, "catalogs"), "private-copy.vvv")
+        val dest = File(
+            File(activity.filesDir, "catalogs"),
+            "private-copy-${UUID.randomUUID()}.vvv",
+        )
         dest.parentFile?.mkdirs()
         val knownSize = contentSize(activity, uri)
         if (knownSize != null) {
@@ -758,6 +837,7 @@ private fun App(
         val name = displayName(activity, uri)
             ?: uri.lastPathSegment
             ?: "catalog"
+        val generation = openGeneration
         copying = true
         copyPercent = if (knownSize != null) 0 else -1
         status = "Copying $name into app storage" +
@@ -770,21 +850,39 @@ private fun App(
                         ((done * 100) / total).toInt()
                     } else -1
                     activity.runOnUiThread {
-                        copyPercent = pct
-                        if (pct >= 0) status = "Copying to app storage… $pct%"
+                        if (generation == openGeneration && !activity.isFinishing &&
+                            !activity.isDestroyed
+                        ) {
+                            copyPercent = pct
+                            if (pct >= 0) status = "Copying to app storage… $pct%"
+                        }
                     }
                 }
                 activity.runOnUiThread {
+                    if (generation != openGeneration || activity.isFinishing ||
+                        activity.isDestroyed
+                    ) {
+                        dest.delete()
+                        return@runOnUiThread
+                    }
                     copying = false
                     dbPath = dest.absolutePath
-                    openInPlace(dest.absolutePath, privateCopy = true)
-                    if (handle != null) recordRecent(null, uri.toString(), name)
+                    openInPlace(
+                        dest.absolutePath,
+                        privateCopy = true,
+                        displayName = name,
+                        onOpened = { recordRecent(null, uri.toString(), name) },
+                    )
                 }
             } catch (e: Throwable) {
                 dest.delete()
                 activity.runOnUiThread {
-                    copying = false
-                    status = "Could not read the shared file: ${e.message}"
+                    if (generation == openGeneration && !activity.isFinishing &&
+                        !activity.isDestroyed
+                    ) {
+                        copying = false
+                        status = "Could not read the shared file: ${e.message}"
+                    }
                 }
             }
         }.start()
@@ -894,8 +992,7 @@ private fun App(
         }
     }
 
-    // One-shot auto-open for scripts: the activity is recreated on rotation,
-    // so remember that the launch intent has already been consumed.
+    // One-shot auto-open for scripts; the composition may be recreated.
     var autoConsumed by rememberSaveable { mutableStateOf(false) }
     LaunchedEffect(autoPath, autoMode, autoSearch) {
         if (!autoPath.isNullOrBlank() && !autoConsumed) {
@@ -910,14 +1007,14 @@ private fun App(
         }
     }
 
-    // A catalog handed over by another app ("Open with"). The URI is consumed
-    // once; the activity does not get recreated for it.
-    var viewConsumed by rememberSaveable { mutableStateOf<String?>(null) }
-    LaunchedEffect(viewUri) {
+    // Each ACTION_VIEW is a distinct event, even when the same URI is opened
+    // twice. URI equality cannot identify a new file-manager intent.
+    var viewConsumed by remember { mutableStateOf(-1L) }
+    LaunchedEffect(viewEventId) {
         val uri = viewUri ?: return@LaunchedEffect
-        if (viewConsumed == uri.toString()) return@LaunchedEffect
-        viewConsumed = uri.toString()
-        onViewConsumed()
+        if (viewEventId < 0L || viewConsumed == viewEventId) return@LaunchedEffect
+        viewConsumed = viewEventId
+        onViewConsumed(viewEventId)
         openIncoming(uri)
     }
 
@@ -942,7 +1039,7 @@ private fun App(
         entriesLoading = true
         entries = emptyList()
         val loaded = try {
-            withContext(Dispatchers.IO) {
+            withContext(CatalogDb.dispatcher) {
                 CatalogDb.entries(h, key.first, key.second, includeFolderSizes = showFolderSizes)
             }
         } catch (e: CancellationException) {
@@ -970,7 +1067,7 @@ private fun App(
         searchLoading = true
         searchHits = emptyList()
         val found = try {
-            withContext(Dispatchers.IO) { CatalogDb.search(h, q, SEARCH_LIMIT) }
+            withContext(CatalogDb.dispatcher) { CatalogDb.search(h, q, SEARCH_LIMIT) }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Throwable) {
@@ -989,7 +1086,7 @@ private fun App(
         val h = handle
         if (h == null || infoFileId == null) return@LaunchedEffect
         fileAudio = try {
-            withContext(Dispatchers.IO) { CatalogDb.audioMetadata(h, infoFileId) }
+            withContext(CatalogDb.dispatcher) { CatalogDb.audioMetadata(h, infoFileId) }
         } catch (e: CancellationException) {
             throw e
         } catch (_: Throwable) {
@@ -1096,31 +1193,6 @@ private fun App(
                             )
                         }
 
-                        if (recent.isNotEmpty()) {
-                            Text("Recent catalogs", fontWeight = FontWeight.SemiBold)
-                            recent.forEach { item ->
-                                Card(
-                                    modifier = Modifier.fillMaxWidth().clickable {
-                                        openRecent(item)
-                                    },
-                                ) {
-                                    Column(Modifier.padding(12.dp)) {
-                                        Text(item.name, fontWeight = FontWeight.SemiBold)
-                                        Text(
-                                            item.path ?: item.uri.orEmpty(),
-                                            fontSize = 12.sp,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
-                                    }
-                                }
-                            }
-                            TextButton(onClick = {
-                                recent = emptyList()
-                                saveRecent(recentPrefs, emptyList())
-                            }) { Text("Clear history") }
-                        }
-
                         OutlinedTextField(
                             value = dbPath,
                             onValueChange = { dbPath = it },
@@ -1164,6 +1236,33 @@ private fun App(
                         )
 
                         Text(status)
+
+                        // History is deliberately last: adding entries must
+                        // never move the path field or picker controls.
+                        if (recent.isNotEmpty()) {
+                            Text("Recent catalogs", fontWeight = FontWeight.SemiBold)
+                            recent.forEach { item ->
+                                Card(
+                                    modifier = Modifier.fillMaxWidth().clickable {
+                                        openRecent(item)
+                                    },
+                                ) {
+                                    Column(Modifier.padding(12.dp)) {
+                                        Text(item.name, fontWeight = FontWeight.SemiBold)
+                                        Text(
+                                            item.path ?: item.uri.orEmpty(),
+                                            fontSize = 12.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
+                            }
+                            TextButton(onClick = {
+                                recent = emptyList()
+                                saveRecent(recentPrefs, emptyList())
+                            }) { Text("Clear history") }
+                        }
                     }
                 } else if (searchOpen) {
                     Column(
@@ -1271,7 +1370,7 @@ private fun App(
                             Column(Modifier.weight(1f)) {
                                 Text("Volumes", fontSize = 22.sp, fontWeight = FontWeight.Bold)
                                 Text(
-                                    File(dbPath).name,
+                                    catalogName.ifBlank { File(dbPath).name },
                                     fontSize = 12.sp,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
@@ -1279,9 +1378,8 @@ private fun App(
                             }
                             TextButton(onClick = { searchOpen = true }) { Text("Search") }
                             TextButton(onClick = {
-                                val removed = closeOpen()
-                                status = if (removed) "Catalog closed — private copy deleted."
-                                else "Catalog closed."
+                                closeOpen()
+                                status = "Catalog closed."
                             }) { Text("Close") }
                             Box {
                                 TextButton(onClick = { volumeMenuOpen = true }) { Text("⋮") }
@@ -1320,11 +1418,21 @@ private fun App(
                                 Card(
                                     modifier = Modifier.fillMaxWidth().clickable {
                                         val h = handle ?: return@clickable
-                                        try {
-                                            val rootId = CatalogDb.rootPathId(h, v.id)
-                                            crumbs = listOf(Crumb.Volume(v.id, rootId, v.name))
-                                        } catch (e: Throwable) {
-                                            status = "Cannot open volume: ${e.message}"
+                                        val generation = openGeneration
+                                        scope.launch {
+                                            val rootId = try {
+                                                withContext(CatalogDb.dispatcher) {
+                                                    CatalogDb.rootPathId(h, v.id)
+                                                }
+                                            } catch (e: CancellationException) {
+                                                throw e
+                                            } catch (e: Throwable) {
+                                                status = "Cannot open volume: ${e.message}"
+                                                return@launch
+                                            }
+                                            if (generation == openGeneration && handle == h) {
+                                                crumbs = listOf(Crumb.Volume(v.id, rootId, v.name))
+                                            }
                                         }
                                     }
                                 ) {
@@ -1444,9 +1552,8 @@ private fun App(
                     }
 
                     TextButton(onClick = {
-                        val removed = closeOpen()
-                        status = if (removed) "Catalog closed — private copy deleted."
-                        else "Catalog closed."
+                        closeOpen()
+                        status = "Catalog closed."
                     }) { Text("Close catalog") }
                 }
             }

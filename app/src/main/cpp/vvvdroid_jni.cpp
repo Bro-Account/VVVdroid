@@ -1,5 +1,6 @@
 #include <jni.h>
 #include <ibase.h>
+#include <android/log.h>
 
 #include <cerrno>
 #include <cstdlib>
@@ -73,11 +74,29 @@ jobjectArray runStringQuery(JNIEnv* env, CatalogHandle* h, const char* sql,
     XSQLDA* sqlda = static_cast<XSQLDA*>(malloc(XSQLDA_LENGTH(1)));
     sqlda->sqln = 1;
     sqlda->version = 1;
+    short boundCols = 0;
+
+    auto releaseSqlda = [&]() {
+        for (short i = 0; i < boundCols; ++i) {
+            free(sqlda->sqlvar[i].sqldata);
+            free(sqlda->sqlvar[i].sqlind);
+        }
+        free(sqlda);
+        sqlda = nullptr;
+    };
+    auto releaseStatement = [&]() {
+        if (stmt != 0) {
+            ISC_STATUS_ARRAY ignored;
+            isc_dsql_free_statement(ignored, &stmt, DSQL_drop);
+            stmt = 0;
+        }
+    };
 
     if (isc_dsql_allocate_statement(status, &h->db, &stmt) ||
         isc_dsql_prepare(status, &h->tr, &stmt, 0, const_cast<char*>(sql), 3, sqlda)) {
         std::string err = fbErrorText(status);
-        free(sqlda);
+        releaseSqlda();
+        releaseStatement();
         throwJava(env, std::string(label) + ": " + err);
         return nullptr;
     }
@@ -91,7 +110,8 @@ jobjectArray runStringQuery(JNIEnv* env, CatalogHandle* h, const char* sql,
         sqlda->version = 1;
         if (isc_dsql_describe(status, &stmt, 3, sqlda)) {
             std::string err = fbErrorText(status);
-            free(sqlda);
+            releaseSqlda();
+            releaseStatement();
             throwJava(env, std::string(label) + ": " + err);
             return nullptr;
         }
@@ -104,11 +124,18 @@ jobjectArray runStringQuery(JNIEnv* env, CatalogHandle* h, const char* sql,
         var.sqldata = static_cast<char*>(malloc(var.sqllen + 2));
         var.sqlind = static_cast<short*>(malloc(sizeof(short)));
     }
+    boundCols = cols;
 
     std::vector<std::vector<std::string>> rows;
     std::string execError;
     if (isc_dsql_execute(status, &h->tr, &stmt, 3, nullptr) == 0) {
-        while (isc_dsql_fetch(status, &stmt, 3, sqlda) == 0) {
+        while (true) {
+            const ISC_STATUS fetched = isc_dsql_fetch(status, &stmt, 3, sqlda);
+            if (fetched == 100) break; // end of stream
+            if (fetched != 0) {
+                execError = fbErrorText(status);
+                break;
+            }
             std::vector<std::string> row;
             for (short i = 0; i < cols; ++i) {
                 const XSQLVAR& var = sqlda->sqlvar[i];
@@ -126,12 +153,8 @@ jobjectArray runStringQuery(JNIEnv* env, CatalogHandle* h, const char* sql,
         execError = fbErrorText(status);
     }
 
-    for (short i = 0; i < cols; ++i) {
-        free(sqlda->sqlvar[i].sqldata);
-        free(sqlda->sqlvar[i].sqlind);
-    }
-    free(sqlda);
-    isc_dsql_free_statement(status, &stmt, DSQL_drop);
+    releaseSqlda();
+    releaseStatement();
 
     if (!execError.empty()) {
         throwJava(env, std::string(label) + ": " + execError);
@@ -139,11 +162,12 @@ jobjectArray runStringQuery(JNIEnv* env, CatalogHandle* h, const char* sql,
     }
 
     jclass strArrayCls = env->FindClass("[Ljava/lang/String;");
+    jclass stringCls = env->FindClass("java/lang/String");
     jobjectArray result = env->NewObjectArray(
         static_cast<jsize>(rows.size()), strArrayCls, nullptr);
 
     for (jsize r = 0; r < static_cast<jsize>(rows.size()); ++r) {
-        jobjectArray rowArr = env->NewObjectArray(cols, env->FindClass("java/lang/String"), nullptr);
+        jobjectArray rowArr = env->NewObjectArray(cols, stringCls, nullptr);
         for (short c = 0; c < cols; ++c) {
             jstring s = env->NewStringUTF(rows[r][c].c_str());
             env->SetObjectArrayElement(rowArr, c, s);
@@ -152,6 +176,8 @@ jobjectArray runStringQuery(JNIEnv* env, CatalogHandle* h, const char* sql,
         env->SetObjectArrayElement(result, r, rowArr);
         env->DeleteLocalRef(rowArr);
     }
+    env->DeleteLocalRef(stringCls);
+    env->DeleteLocalRef(strArrayCls);
     return result;
 }
 
@@ -202,6 +228,10 @@ Java_com_vvvdroid_app_CatalogDb_openCatalog(JNIEnv* env, jclass, jstring jDbPath
     if (isc_attach_database(status, 0, const_cast<char*>(dbPath), &h->db,
                             static_cast<short>(p - dpb), dpb)) {
         std::string err = fbErrorText(status);
+        if (h->db != 0) {
+            ISC_STATUS_ARRAY ignored;
+            isc_detach_database(ignored, &h->db);
+        }
         delete h;
         env->ReleaseStringUTFChars(jDbPath, dbPath);
         env->ReleaseStringUTFChars(jFirebirdHome, fbHome);
@@ -251,11 +281,29 @@ Java_com_vvvdroid_app_CatalogDb_dbVersion(JNIEnv* env, jclass, jlong jHandle) {
     XSQLDA* sqlda = static_cast<XSQLDA*>(malloc(XSQLDA_LENGTH(1)));
     sqlda->sqln = 1;
     sqlda->version = 1;
+    short boundCols = 0;
+
+    auto releaseSqlda = [&]() {
+        for (short i = 0; i < boundCols; ++i) {
+            free(sqlda->sqlvar[i].sqldata);
+            free(sqlda->sqlvar[i].sqlind);
+        }
+        free(sqlda);
+        sqlda = nullptr;
+    };
+    auto releaseStatement = [&]() {
+        if (stmt != 0) {
+            ISC_STATUS_ARRAY ignored;
+            isc_dsql_free_statement(ignored, &stmt, DSQL_drop);
+            stmt = 0;
+        }
+    };
 
     if (isc_dsql_allocate_statement(status, &h->db, &stmt) ||
         isc_dsql_prepare(status, &h->tr, &stmt, 0, const_cast<char*>(SQL), 3, sqlda)) {
         std::string err = fbErrorText(status);
-        free(sqlda);
+        releaseSqlda();
+        releaseStatement();
         throwJava(env, "dbVersion: " + err);
         return nullptr;
     }
@@ -265,25 +313,29 @@ Java_com_vvvdroid_app_CatalogDb_dbVersion(JNIEnv* env, jclass, jlong jHandle) {
     var.sqltype = SQL_VARYING + 1; // +1 = fill the NULL indicator
     var.sqldata = static_cast<char*>(malloc(var.sqllen + 2));
     var.sqlind = static_cast<short*>(malloc(sizeof(short)));
+    boundCols = 1;
 
     jstring result = nullptr;
-    if (isc_dsql_execute(status, &h->tr, &stmt, 3, nullptr) ||
-        isc_dsql_fetch(status, &stmt, 3, sqlda)) {
-        std::string err = fbErrorText(status);
-        // 100 = end of stream (no row) -> empty catalog, not an error
-        if (status[1] != 100) {
-            free(var.sqldata); free(var.sqlind); free(sqlda);
-            throwJava(env, "dbVersion: " + err);
-            return nullptr;
-        }
-    } else {
+    const ISC_STATUS executed = isc_dsql_execute(status, &h->tr, &stmt, 3, nullptr);
+    if (executed != 0) {
+        releaseSqlda();
+        releaseStatement();
+        throwJava(env, "dbVersion: " + fbErrorText(status));
+        return nullptr;
+    }
+    const ISC_STATUS fetched = isc_dsql_fetch(status, &stmt, 3, sqlda);
+    if (fetched == 0) {
         result = fetchedString(env, sqlda, 0);
+    } else if (fetched != 100) {
+        // 100 = end of stream (no row) -> empty catalog, not an error.
+        releaseSqlda();
+        releaseStatement();
+        throwJava(env, "dbVersion: " + fbErrorText(status));
+        return nullptr;
     }
 
-    free(var.sqldata);
-    free(var.sqlind);
-    free(sqlda);
-    isc_dsql_free_statement(status, &stmt, DSQL_drop);
+    releaseSqlda();
+    releaseStatement();
     return result;
 }
 
@@ -423,8 +475,18 @@ Java_com_vvvdroid_app_CatalogDb_closeCatalog(JNIEnv* env, jclass, jlong jHandle)
     auto* h = reinterpret_cast<CatalogHandle*>(static_cast<intptr_t>(jHandle));
     if (h == nullptr) return;
     ISC_STATUS_ARRAY status;
-    if (h->tr != 0) isc_rollback_transaction(status, &h->tr);
-    if (h->db != 0) isc_detach_database(status, &h->db);
+    if (h->tr != 0 && isc_rollback_transaction(status, &h->tr) != 0) {
+        // Detach still performs transaction cleanup; report the rollback
+        // failure but do not lose the database handle because of it.
+        __android_log_print(ANDROID_LOG_ERROR, "VVVdroid", "rollback: %s",
+                            fbErrorText(status).c_str());
+    }
+    if (h->db != 0 && isc_detach_database(status, &h->db) != 0) {
+        // Keep the native handle alive on failure. The caller must not delete
+        // a private copy while the engine can still be attached to it.
+        throwJava(env, "detach failed: " + fbErrorText(status));
+        return;
+    }
     delete h;
 }
 
