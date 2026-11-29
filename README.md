@@ -96,6 +96,12 @@ builds, installs, pushes test catalogs and dumps the UI text — it needs an
 AVD plus roughly 12 GB free disk space and 8 GB RAM (the API 37 image is
 large).
 
+`scripts/lifecycle-test.ps1` is the debug-emulator regression test for
+file-manager hand-offs: open → Back → open another file, replace a catalog
+while searching, repeated opens of the same URI, private-copy cleanup and the
+open-screen layout. It inspects the app process through `run-as` and verifies
+that all test-catalog MD5s remain unchanged.
+
 ## License
 
 VVVdroid is free software: you can redistribute it and/or modify it under the
