@@ -76,7 +76,16 @@ function Invoke-Adb {
     param([string[]]$Arguments)
     $target = @()
     if ($Serial) { $target = @("-s", $Serial) }
-    $lines = @(& $Adb @target @Arguments 2>&1 | ForEach-Object { $_.ToString() })
+    # Windows PowerShell 5.1 turns native stderr into ErrorRecord objects when
+    # redirected; adb writes normal progress there, so don't let Stop abort.
+    $previous = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $lines = @(& $Adb @target @Arguments 2>&1 | ForEach-Object { $_.ToString() })
+    }
+    finally {
+        $ErrorActionPreference = $previous
+    }
     return [pscustomobject]@{ Lines = $lines; Text = ($lines -join "`n"); Code = $LASTEXITCODE }
 }
 
