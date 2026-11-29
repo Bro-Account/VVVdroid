@@ -231,7 +231,7 @@ object CatalogDb {
                     "  JOIN TREE T ON P.FATHER_ID = T.PATH_ID" +
                     ") " +
                     "SELECT CAST(T.ROOT_ID AS VARCHAR(20)), " +
-                    "CAST(COALESCE(SUM(F.FILE_SIZE), 0) AS VARCHAR(20)) " +
+                    "CAST(CAST(COALESCE(SUM(F.FILE_SIZE), 0) AS BIGINT) AS VARCHAR(20)) " +
                     "FROM TREE T JOIN FILES F ON F.PATH_ID = T.PATH_ID " +
                     "GROUP BY T.ROOT_ID"
         ).associate { row ->
