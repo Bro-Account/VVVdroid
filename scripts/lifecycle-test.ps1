@@ -1,8 +1,9 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-    Regression test for file-manager opens, Back/Activity cleanup, catalog
-    switching during a search, private-copy cleanup and open-screen layout.
+    Regression test for file-manager opens, Back/Activity cleanup, rapid and
+    repeated opens, switching during search/copy, private-copy cleanup and the
+    open-screen layout.
 
 .DESCRIPTION
     Uses a debuggable APK and `adb shell run-as` to inspect the app process's
@@ -42,7 +43,8 @@ function Invoke-Adb {
     $previous = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
     try {
-        $lines = @(& $Adb @target @Arguments 2>&1 | ForEach-Object { $_.ToString() })
+        $allArguments = @($target) + @($Arguments)
+        $lines = @(& $Adb $allArguments 2>&1 | ForEach-Object { $_.ToString() })
     }
     finally { $ErrorActionPreference = $previous }
     return [pscustomobject]@{ Lines = $lines; Text = ($lines -join "`n"); Code = $LASTEXITCODE }
@@ -64,6 +66,17 @@ function Wait-Ui {
         if ($xml -match $Pattern) { return $xml }
     }
     throw "Timed out waiting for UI /$Pattern/. Last text: $xml"
+}
+
+function Wait-Log {
+    param([string]$Pattern, [int]$TimeoutSeconds = 10)
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    while ((Get-Date) -lt $deadline) {
+        Start-Sleep -Milliseconds 250
+        $text = (Invoke-Adb @("logcat", "-d", "-b", "main", "-s", "VVVdroid")).Text
+        if ($text -match $Pattern) { return }
+    }
+    throw "Timed out waiting for log /$Pattern/."
 }
 
 function Tap-Text {
@@ -88,7 +101,8 @@ function Get-AppPid {
 function Get-CatalogFds {
     param([string]$AppPid)
     $target = if ($Serial) { @("-s", $Serial) } else { @() }
-    $lines = & $Adb @target shell run-as $Pkg ls -l "/proc/$AppPid/fd" 2>$null
+    $command = $target + @("shell", "run-as", $Pkg, "ls", "-l", "/proc/$AppPid/fd")
+    $lines = (Invoke-Adb $command).Lines
     $text = $lines -join "`n"
     # Some lock targets wrap onto a second ls line; the trailing arrow catches
     # those as well as the database and private-copy descriptors.
@@ -99,29 +113,47 @@ function Get-CatalogFds {
 
 function Wait-NoCatalog {
     param([string]$AppPid)
-    for ($i = 0; $i -lt 45; $i++) {
-        Start-Sleep -Seconds 1
+    $emptyChecks = 0
+    for ($i = 0; $i -lt 90; $i++) {
+        Start-Sleep -Milliseconds 500
         $appPid = Get-AppPid
-        if (-not $appPid -or -not (Get-CatalogFds $AppPid)) { return }
+        if (-not $appPid) { return }
+        if (-not (Get-CatalogFds $AppPid)) {
+            $emptyChecks++
+            if ($emptyChecks -ge 3) { return }
+        } else {
+            $emptyChecks = 0
+        }
     }
     throw "Catalog descriptors remained open after Back (pid $AppPid)."
 }
 
 function Assert-SingleCatalog {
     param([string]$AppPid, [string]$ExpectedName)
-    $databases = @((Get-CatalogFds $AppPid) | Where-Object { $_ -match '\.vvv(?: \(deleted\))?\s*$' })
+    $databases = @()
+    for ($i = 0; $i -lt 20 -and $databases.Count -eq 0; $i++) {
+        $databases = @((Get-CatalogFds $AppPid) | Where-Object { $_ -match '\.vvv(?: \(deleted\))?\s*$' })
+        if ($databases.Count -eq 0) { Start-Sleep -Milliseconds 250 }
+    }
     if ($databases.Count -ne 1 -or $databases[0] -notmatch [regex]::Escape($ExpectedName)) {
         throw "Expected only $ExpectedName, found: $($databases -join '; ')"
     }
 }
 
 function Start-View {
-    param([string]$RemotePath)
-    Invoke-Adb @(
+    param([string]$RemotePath, [int]$CopyDelayMs = 0)
+    $arguments = @(
         "shell", "am", "start", "-n", "$Pkg/.MainActivity",
         "-a", "android.intent.action.VIEW",
         "-d", "file://$RemotePath", "-t", "application/octet-stream"
-    ) | Out-Null
+    )
+    if ($CopyDelayMs -gt 0) {
+        $arguments += @("-e", "vvv.copyDelayMs", "$CopyDelayMs")
+    }
+    $launch = Invoke-Adb $arguments
+    if ($launch.Code -ne 0 -or $launch.Text -match '(?m)^Error:') {
+        throw "VIEW launch failed: $($launch.Text)"
+    }
 }
 
 function Assert-Md5 {
@@ -167,8 +199,9 @@ foreach ($local in $catalogs) {
 }
 Invoke-Adb @("shell", "logcat", "-c") | Out-Null
 
-Write-Host "1/5 VIEW -> Back -> second VIEW, same cached process"
+Write-Host "1/7 VIEW -> Back -> second VIEW, same cached process"
 Invoke-Adb @("shell", "am", "force-stop", $Pkg) | Out-Null
+Start-Sleep -Seconds 1
 Start-View $remote[$catalogs[1]]
 Wait-Ui 'Schema version' | Out-Null
 $appPid = Get-AppPid
@@ -181,14 +214,22 @@ Wait-Ui 'Schema version' | Out-Null
 if ((Get-AppPid) -ne $appPid) { throw "Process changed between file-manager opens." }
 Assert-SingleCatalog $appPid (Split-Path $remote[$catalogs[0]] -Leaf)
 
-Write-Host "2/5 Same URI delivered twice through onNewIntent"
+Write-Host "2/7 Same URI delivered twice through onNewIntent"
 Start-View $remote[$catalogs[0]]
 Start-Sleep -Seconds 2
 Wait-Ui 'Schema version' | Out-Null
 Assert-SingleCatalog $appPid (Split-Path $remote[$catalogs[0]] -Leaf)
 
-Write-Host "3/5 Replace catalog while a search is still running"
+Write-Host "3/7 Back-to-back opens cannot overlap attachments"
+Start-View $remote[$catalogs[0]]
+Start-View $remote[$catalogs[1]]
+Start-Sleep -Seconds 2
+Wait-Ui 'Schema version' | Out-Null
+Assert-SingleCatalog $appPid (Split-Path $remote[$catalogs[1]] -Leaf)
+
+Write-Host "4/7 Replace catalog while a search is still running"
 Invoke-Adb @("shell", "am", "force-stop", $Pkg) | Out-Null
+Start-Sleep -Seconds 1
 Invoke-Adb @(
     "shell", "am", "start", "-n", "$Pkg/.MainActivity",
     "-e", "vvv.catalog", $remote[$catalogs[0]],
@@ -201,7 +242,20 @@ Start-View $remote[$catalogs[1]]
 Wait-Ui 'Schema version' | Out-Null
 Assert-SingleCatalog $appPid (Split-Path $remote[$catalogs[1]] -Leaf)
 
-Write-Host "4/5 RW private copy is removed after Back"
+Write-Host "5/7 VIEW arriving during a copy is queued, not lost"
+Start-View $remote[$catalogs[2]] -CopyDelayMs 2000
+Wait-Ui 'Copy & open' | Out-Null
+Tap-Text 'Copy & open'
+Start-View $remote[$catalogs[1]]
+Wait-Log 'Queued ACTION_VIEW during copy'
+Wait-Ui 'Schema version' | Out-Null
+Assert-SingleCatalog $appPid (Split-Path $remote[$catalogs[1]] -Leaf)
+$target = if ($Serial) { @("-s", $Serial) } else { @() }
+$command = $target + @("shell", "run-as", $Pkg, "ls", "files/catalogs")
+$left = (& $Adb $command 2>$null)
+if ($left) { throw "Unused copy remained after queued VIEW: $left" }
+
+Write-Host "6/7 RW private copy is removed after Back"
 Start-View $remote[$catalogs[2]]
 Wait-Ui 'Copy & open' | Out-Null
 Tap-Text 'Copy & open'
@@ -211,10 +265,11 @@ Assert-SingleCatalog $appPid 'private-copy-'
 Invoke-Adb @("shell", "input", "keyevent", "4") | Out-Null
 Wait-NoCatalog $appPid
 $target = if ($Serial) { @("-s", $Serial) } else { @() }
-$left = (& $Adb @target shell run-as $Pkg ls files/catalogs 2>$null)
+$command = $target + @("shell", "run-as", $Pkg, "ls", "files/catalogs")
+$left = (& $Adb $command 2>$null)
 if ($left) { throw "Private copy files remained: $left" }
 
-Write-Host "5/5 Recent catalogs is below the primary controls"
+Write-Host "7/7 Recent catalogs is below the primary controls"
 Invoke-Adb @(
     "shell", "am", "start", "-n", "$Pkg/.MainActivity",
     "-a", "android.intent.action.MAIN", "-c", "android.intent.category.LAUNCHER"
