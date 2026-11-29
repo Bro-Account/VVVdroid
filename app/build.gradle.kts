@@ -28,8 +28,8 @@ android {
         // Development builds use a -dev suffix; the release tag must equal the
         // versionName without it (release.yml checks this). Bump versionCode
         // for every build handed out, and keep it clear of the release code.
-        versionCode = 16
-        versionName = "0.6-dev-4"
+        versionCode = 17
+        versionName = "0.6-dev-5"
 
         ndk {
             // matches the ABIs we link libfbclient.so for; the AAR ships all four
