@@ -4,6 +4,7 @@ import android.Manifest
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
@@ -49,6 +50,8 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
 import java.util.Locale
 
@@ -120,6 +123,70 @@ private sealed class Crumb(val title: String) {
 /** A catalog a provider exposes only as a stream (no resolvable path); it has
  *  to be copied into app storage before Firebird can open it. */
 private class StreamSource(val uri: Uri, val name: String, val size: Long?)
+
+/** One entry in the local recent-catalog history. Exactly one of [path] and
+ *  [uri] is set: real files use a path, stream-only providers use a URI. */
+private data class RecentCatalog(
+    val path: String?,
+    val uri: String?,
+    val name: String,
+    val lastOpened: Long,
+)
+
+private const val MAX_RECENT_CATALOGS = 5
+private const val RECENT_PREFS = "recent_catalogs"
+
+private fun loadRecent(prefs: SharedPreferences): List<RecentCatalog> {
+    val raw = prefs.getString("entries", "[]").orEmpty()
+    return try {
+        val array = JSONArray(raw)
+        (0 until array.length()).map { i ->
+            val obj = array.getJSONObject(i)
+            val path = obj.optString("path").takeIf { it.isNotBlank() }
+            val uri = obj.optString("uri").takeIf { it.isNotBlank() }
+            RecentCatalog(
+                path = path,
+                uri = uri,
+                name = obj.optString("name").ifBlank {
+                    path?.let { File(it).name }
+                        ?: uri?.substringAfterLast('/')
+                        ?: "Catalog"
+                },
+                lastOpened = obj.optLong("lastOpened"),
+            )
+        }.filter { it.path != null || it.uri != null }.take(MAX_RECENT_CATALOGS)
+    } catch (_: Exception) {
+        emptyList()
+    }
+}
+
+private fun saveRecent(prefs: SharedPreferences, entries: List<RecentCatalog>) {
+    val array = JSONArray()
+    for (entry in entries) {
+        array.put(
+            JSONObject()
+                .put("path", entry.path ?: "")
+                .put("uri", entry.uri ?: "")
+                .put("name", entry.name)
+                .put("lastOpened", entry.lastOpened)
+        )
+    }
+    prefs.edit().putString("entries", array.toString()).apply()
+}
+
+/** Keeps a content:// history entry reopenable when the provider granted a
+ *  persistable permission (SAF does; most file-manager VIEW intents do not). */
+private fun persistReadPermission(context: Context, uri: Uri) {
+    if (uri.scheme != "content") return
+    try {
+        context.contentResolver.takePersistableUriPermission(
+            uri, Intent.FLAG_GRANT_READ_URI_PERMISSION
+        )
+    } catch (_: SecurityException) {
+        // The transient VIEW grant still works for this session; the history
+        // entry may need to be picked again after the process is killed.
+    }
+}
 
 /** Whether the app may read arbitrary files on shared storage. */
 private fun hasStorageAccess(context: Context): Boolean {
@@ -384,7 +451,13 @@ private fun App(
     onViewConsumed: () -> Unit = {},
 ) {
     var hasAllFiles by remember { mutableStateOf(hasStorageAccess(activity)) }
-    var dbPath by remember { mutableStateOf("") }
+    val recentPrefs = remember {
+        activity.getSharedPreferences(RECENT_PREFS, Context.MODE_PRIVATE)
+    }
+    var recent by remember { mutableStateOf(loadRecent(recentPrefs)) }
+    var dbPath by remember {
+        mutableStateOf(recent.firstOrNull { it.path != null }?.path.orEmpty())
+    }
     var handle by remember { mutableStateOf<Long?>(null) }
     var status by remember { mutableStateOf("No catalog open.") }
     var volumes by remember { mutableStateOf<List<CatalogDb.Volume>>(emptyList()) }
@@ -482,6 +555,22 @@ private fun App(
         if (term.isNotEmpty()) searchQuery = term
     }
 
+    /** Moves a successfully opened catalog to the front of the local history. */
+    fun recordRecent(path: String?, uri: String?, name: String) {
+        val key = path ?: uri ?: return
+        val displayName = name.ifBlank {
+            path?.let { File(it).name }
+                ?: uri?.substringAfterLast('/')
+                ?: "Catalog"
+        }
+        val entry = RecentCatalog(path, uri, displayName, System.currentTimeMillis())
+        val updated = (listOf(entry) + recent.filter { (it.path ?: it.uri) != key })
+            .take(MAX_RECENT_CATALOGS)
+        recent = updated
+        saveRecent(recentPrefs, updated)
+        if (path != null) dbPath = path
+    }
+
     /** Closes the catalog; a private copy is deleted. Returns true if removed. */
     fun closeOpen(): Boolean {
         var deletedCopy = false
@@ -523,6 +612,7 @@ private fun App(
                     "Open. Schema version $ver — WARNING: read-write catalog opened " +
                             "in place; the engine may modify it and trigger a re-sync."
             }
+            if (!privateCopy) recordRecent(path, null, File(path).name)
         } catch (e: Throwable) {
             // A failure after attach (e.g. while reading SERVICE) must not
             // leave a half-open native handle behind.
@@ -590,6 +680,7 @@ private fun App(
                     copying = false
                     dbPath = dest.absolutePath
                     openInPlace(dest.absolutePath, privateCopy = true)
+                    if (handle != null) recordRecent(src.path, null, src.name)
                 }
             } catch (e: Throwable) {
                 dest.delete()
@@ -651,6 +742,7 @@ private fun App(
                     copying = false
                     dbPath = dest.absolutePath
                     openInPlace(dest.absolutePath, privateCopy = true)
+                    if (handle != null) recordRecent(null, uri.toString(), name)
                 }
             } catch (e: Throwable) {
                 dest.delete()
@@ -711,6 +803,7 @@ private fun App(
     /** Opens a `file://`/`content://` catalog: in place when the URI maps to a
      *  real file, as a private stream copy otherwise. */
     fun openIncoming(uri: Uri) {
+        persistReadPermission(activity, uri)
         val name = displayName(activity, uri) ?: uri.lastPathSegment ?: "catalog"
         if (copying) {
             status = "A copy is still in progress — please wait."
@@ -733,10 +826,20 @@ private fun App(
         }
     }
 
+    fun openRecent(item: RecentCatalog) {
+        if (item.path != null) {
+            dbPath = item.path
+            startOpen(item.path, MainActivity.MODE_AUTO)
+        } else if (item.uri != null) {
+            openIncoming(Uri.parse(item.uri))
+        }
+    }
+
     val pickCatalog = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri ->
         if (uri != null) {
+            persistReadPermission(activity, uri)
             val resolved = localPathFor(activity, uri)
             if (resolved != null) {
                 dbPath = resolved
@@ -906,7 +1009,8 @@ private fun App(
                     Column(
                         modifier = Modifier.fillMaxSize()
                             .windowInsetsPadding(WindowInsets.safeDrawing)
-                            .padding(16.dp),
+                            .padding(16.dp)
+                            .verticalScroll(rememberScrollState()),
                         verticalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -944,6 +1048,31 @@ private fun App(
                                         "read-only catalogs are never modified. A read-write " +
                                         "catalog is opened as a private copy by default."
                             )
+                        }
+
+                        if (recent.isNotEmpty()) {
+                            Text("Recent catalogs", fontWeight = FontWeight.SemiBold)
+                            recent.forEach { item ->
+                                Card(
+                                    modifier = Modifier.fillMaxWidth().clickable {
+                                        openRecent(item)
+                                    },
+                                ) {
+                                    Column(Modifier.padding(12.dp)) {
+                                        Text(item.name, fontWeight = FontWeight.SemiBold)
+                                        Text(
+                                            item.path ?: item.uri.orEmpty(),
+                                            fontSize = 12.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
+                            }
+                            TextButton(onClick = {
+                                recent = emptyList()
+                                saveRecent(recentPrefs, emptyList())
+                            }) { Text("Clear history") }
                         }
 
                         OutlinedTextField(
