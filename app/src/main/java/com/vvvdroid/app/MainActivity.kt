@@ -484,7 +484,15 @@ private fun App(
                 File(path).takeIf { it.exists() }?.delete()
                 if (dbPath == path) dbPath = ""
             }
-            status = "Open failed: ${e.message}"
+            val detail = e.message.orEmpty()
+            status = when {
+                detail.contains("in use", ignoreCase = true) ||
+                        detail.contains("lock", ignoreCase = true) ||
+                        detail.contains("shared", ignoreCase = true) ->
+                    "The catalog may be open in another program. Close it " +
+                            "there and try again. ($detail)"
+                else -> "Open failed: $detail"
+            }
         }
     }
 
