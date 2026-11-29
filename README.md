@@ -8,6 +8,7 @@ companion to the desktop app
 [eVVVolved](https://github.com/Bro-Account/eVVVolved).
 
 <p align="center">
+  <img src="docs/screenshot-volumes.jpg" alt="VVVdroid volume overview with search and options" width="320">
   <img src="docs/screenshot.jpg" alt="VVVdroid browsing a catalog volume" width="320">
 </p>
 
