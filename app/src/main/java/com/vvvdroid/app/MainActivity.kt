@@ -34,6 +34,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
@@ -868,8 +870,17 @@ private fun App(
                                 modifier = Modifier.weight(1f),
                                 fontSize = 24.sp,
                                 fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                             )
-                            TextButton(onClick = { settingsOpen = true }) { Text("Settings") }
+                            IconButton(
+                                onClick = { settingsOpen = true },
+                                modifier = Modifier.semantics {
+                                    contentDescription = "Settings"
+                                },
+                            ) {
+                                Text("⚙", fontSize = 22.sp)
+                            }
                         }
 
                         if (!hasAllFiles) {
