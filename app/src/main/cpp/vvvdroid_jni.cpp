@@ -21,6 +21,9 @@ struct CatalogHandle {
     // FB_API_HANDLE is `unsigned int` on this platform (not a pointer)
     isc_db_handle db = 0;
     isc_tr_handle tr = 0;
+    // Attach/transaction failures return the handle to Kotlin so process-wide
+    // ownership can retry detach instead of discarding a live attachment.
+    std::string initializationError;
 };
 
 std::string fbErrorText(ISC_STATUS* status) {
@@ -196,6 +199,8 @@ extern "C" {
 // carries the persistent read-only flag (hdr_read_only, set once e.g. with
 // "gfix -mode read_only"). dbReadOnly() below reports that state so the app
 // can warn when the catalog is read-write and may be modified on open.
+// Attach/transaction errors are returned through initializationError rather
+// than discarding a partially attached handle; Kotlin owns its cleanup.
 // ---------------------------------------------------------------------------
 JNIEXPORT jlong JNICALL
 Java_com_vvvdroid_app_CatalogDb_openCatalog(JNIEnv* env, jclass, jstring jDbPath,
@@ -227,35 +232,36 @@ Java_com_vvvdroid_app_CatalogDb_openCatalog(JNIEnv* env, jclass, jstring jDbPath
     auto* h = new CatalogHandle();
     if (isc_attach_database(status, 0, const_cast<char*>(dbPath), &h->db,
                             static_cast<short>(p - dpb), dpb)) {
-        std::string err = fbErrorText(status);
-        if (h->db != 0) {
-            ISC_STATUS_ARRAY ignored;
-            isc_detach_database(ignored, &h->db);
-        }
-        delete h;
+        h->initializationError = "attach failed: " + fbErrorText(status);
         env->ReleaseStringUTFChars(jDbPath, dbPath);
         env->ReleaseStringUTFChars(jFirebirdHome, fbHome);
-        throwJava(env, "attach failed: " + err);
-        return 0;
+        return static_cast<jlong>(reinterpret_cast<intptr_t>(h));
     }
 
     // isc_tpb_read = read-only transaction (there is no isc_tpb_read_only)
     static const char tpb[] = {isc_tpb_version1, isc_tpb_read,
                                isc_tpb_concurrency, isc_tpb_wait};
     if (isc_start_transaction(status, &h->tr, 1, &h->db, sizeof(tpb), tpb)) {
-        std::string err = fbErrorText(status);
-        ISC_STATUS_ARRAY st2;
-        isc_detach_database(st2, &h->db);
-        delete h;
+        h->initializationError = "start transaction failed: " + fbErrorText(status);
         env->ReleaseStringUTFChars(jDbPath, dbPath);
         env->ReleaseStringUTFChars(jFirebirdHome, fbHome);
-        throwJava(env, "start transaction failed: " + err);
-        return 0;
+        return static_cast<jlong>(reinterpret_cast<intptr_t>(h));
     }
 
     env->ReleaseStringUTFChars(jDbPath, dbPath);
     env->ReleaseStringUTFChars(jFirebirdHome, fbHome);
     return static_cast<jlong>(reinterpret_cast<intptr_t>(h));
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_vvvdroid_app_CatalogDb_initializationError(JNIEnv* env, jclass, jlong jHandle) {
+    auto* h = reinterpret_cast<CatalogHandle*>(static_cast<intptr_t>(jHandle));
+    if (h == nullptr) {
+        throwJava(env, "catalog not open");
+        return nullptr;
+    }
+    if (h->initializationError.empty()) return nullptr;
+    return env->NewStringUTF(h->initializationError.c_str());
 }
 
 // ---------------------------------------------------------------------------

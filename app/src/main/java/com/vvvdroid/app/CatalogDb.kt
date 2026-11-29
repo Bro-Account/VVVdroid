@@ -3,7 +3,9 @@ package com.vvvdroid.app
 import android.util.Log
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.asCoroutineDispatcher
+import java.io.File
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 /**
  * JNI bridge to the Firebird C API (libfbclient.so).
@@ -22,6 +24,14 @@ object CatalogDb {
     private val dbExecutor = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "VVVdroid-db").apply { isDaemon = true }
     }
+    private val closeRetryExecutor = Executors.newSingleThreadScheduledExecutor { runnable ->
+        Thread(runnable, "VVVdroid-close-retry").apply { isDaemon = true }
+    }
+
+    // Process-wide ownership: only this attachment may be queried, and a new
+    // open closes it on the same worker before attaching the next catalog.
+    @Volatile
+    private var owned: OwnedCatalog? = null
 
     /** Dispatcher for calls that use an attached catalog handle. */
     val dispatcher: CoroutineDispatcher = dbExecutor.asCoroutineDispatcher()
@@ -64,64 +74,160 @@ object CatalogDb {
         System.loadLibrary("vvvdroid")
     }
 
+    /** Identity token for one attachment. Native pointer reuse can never make
+     *  a stale UI session look current after a later open. */
+    class CatalogSession internal constructor(val nativeHandle: Long)
+
     data class OpenedCatalog(
-        val handle: Long,
+        val session: CatalogSession,
         val version: String,
         val readOnly: Boolean,
         val volumes: List<Volume>,
     )
 
+    sealed interface OpenResult {
+        data class Success(val catalog: OpenedCatalog) : OpenResult
+        data class Failure(
+            val error: Throwable,
+            val privateCopyRetained: Boolean,
+            val nativeCleanupPending: Boolean,
+        ) : OpenResult
+    }
+
+    private data class OwnedCatalog(
+        val session: CatalogSession,
+        val privateCopyPath: String?,
+    )
+
+    /** True when [session] is still the process-wide current attachment. */
+    fun isCurrent(session: CatalogSession): Boolean = owned?.session === session
+
+    private fun requireCurrent(session: CatalogSession) {
+        check(owned?.session === session) { "catalog is no longer current" }
+    }
+
+    /** Must only be called on [dispatcher]. Leaves [catalog] owned on failure. */
+    private fun closeOwned(catalog: OwnedCatalog): Boolean {
+        if (owned?.session !== catalog.session) return true
+        return try {
+            closeCatalog(catalog.session.nativeHandle)
+            owned = null
+            catalog.privateCopyPath?.let { path -> File(path).delete() }
+            true
+        } catch (e: Throwable) {
+            Log.e("VVVdroid", "Could not close catalog; retaining handle for retry", e)
+            false
+        }
+    }
+
+    private fun scheduleCloseRetry(catalog: OwnedCatalog, attempt: Int = 0) {
+        val delayMs = 250L shl attempt.coerceAtMost(4)
+        closeRetryExecutor.schedule({
+            dbExecutor.execute {
+                if (owned?.session !== catalog.session) return@execute
+                if (!closeOwned(catalog)) {
+                    // Keep ownership reachable and retry for the lifetime of
+                    // the process; a later open also attempts the close first.
+                    scheduleCloseRetry(catalog, attempt + 1)
+                }
+            }
+        }, delayMs, TimeUnit.MILLISECONDS)
+    }
+
     /**
-     * Opens and initializes a catalog on [dispatcher]. The callback also runs
-     * there. Failures after attach close the native handle before reporting.
+     * Opens and initializes a catalog on [dispatcher]. The previous owned
+     * attachment is closed first, so rapid requests cannot overlap. The
+     * callback also runs there; failures retain an attached handle and its
+     * private copy safely until a retry succeeds.
      */
     fun openCatalogAsync(
         dbPath: String,
         firebirdHome: String,
-        onOpened: (Result<OpenedCatalog>) -> Unit,
+        privateCopyPath: String? = null,
+        onOpened: (OpenResult) -> Unit,
     ) {
         dbExecutor.execute {
-            var handle = 0L
-            try {
-                handle = openCatalog(dbPath, firebirdHome)
-                val opened = OpenedCatalog(
-                    handle = handle,
-                    version = dbVersion(handle),
-                    readOnly = dbReadOnly(handle),
-                    volumes = volumes(handle),
-                )
-                onOpened(Result.success(opened))
-            } catch (e: Throwable) {
-                if (handle != 0L) {
-                    try { closeCatalog(handle) } catch (closeError: Throwable) {
-                        Log.e("VVVdroid", "Could not close partially opened catalog", closeError)
+            val result = try {
+                val previous = owned
+                if (previous != null && !closeOwned(previous)) {
+                    scheduleCloseRetry(previous)
+                    OpenResult.Failure(
+                        IllegalStateException("The previous catalog could not be closed."),
+                        privateCopyRetained = false,
+                        nativeCleanupPending = true,
+                    )
+                } else {
+                    val nativeHandle = openCatalog(dbPath, firebirdHome)
+                    val session = CatalogSession(nativeHandle)
+                    val current = OwnedCatalog(session, privateCopyPath)
+                    owned = current
+                    try {
+                        initializationError(nativeHandle)?.let { throw IllegalStateException(it) }
+                        val opened = OpenedCatalog(
+                            session = session,
+                            version = dbVersion(nativeHandle),
+                            readOnly = dbReadOnly(nativeHandle),
+                            volumes = volumes(session),
+                        )
+                        OpenResult.Success(opened)
+                    } catch (e: Throwable) {
+                        val retained = !closeOwned(current)
+                        if (retained) scheduleCloseRetry(current)
+                        OpenResult.Failure(
+                            e,
+                            privateCopyRetained = retained && current.privateCopyPath != null,
+                            nativeCleanupPending = retained,
+                        )
                     }
                 }
-                onOpened(Result.failure(e))
+            } catch (e: Throwable) {
+                // openCatalog only throws before returning an owned handle.
+                OpenResult.Failure(
+                    e,
+                    privateCopyRetained = false,
+                    nativeCleanupPending = false,
+                )
+            }
+            try {
+                onOpened(result)
+            } catch (e: Throwable) {
+                Log.e("VVVdroid", "Catalog open callback failed", e)
             }
         }
     }
 
     /**
-     * Detaches on [dispatcher], after earlier database calls have finished.
-     * [onClosed] runs only after the native handle and private copy are safe
-     * to release; it must not call back into an attached catalog.
+     * Closes the process-owned attachment on [dispatcher], after earlier
+     * database calls finish. A stale handle never closes a newer catalog.
+     * [onClosed] receives false on detach failure; ownership is retained and
+     * retried instead of being lost.
      */
-    fun closeCatalogAsync(handle: Long, onClosed: () -> Unit = {}) {
+    fun closeCatalogAsync(session: CatalogSession, onClosed: (Boolean) -> Unit = {}) {
         dbExecutor.execute {
+            val current = owned
+            val closed = if (current == null || current.session !== session) {
+                true
+            } else {
+                val ok = closeOwned(current)
+                if (!ok) scheduleCloseRetry(current)
+                ok
+            }
             try {
-                closeCatalog(handle)
-                onClosed()
+                onClosed(closed)
             } catch (e: Throwable) {
-                // Do not report success or delete a private copy if detach
-                // failed. Process teardown is the final native safety net.
-                Log.e("VVVdroid", "Could not close catalog", e)
+                Log.e("VVVdroid", "Catalog close callback failed", e)
             }
         }
     }
 
-    /** Must be called on [dispatcher]. Throws IllegalStateException on failure. */
+    /**
+     * Must be called on [dispatcher]. Returns an owned handle even when attach
+     * or transaction startup failed; [initializationError] carries the reason.
+     */
     external fun openCatalog(dbPath: String, firebirdHome: String): Long
+
+    /** Attach/transaction error retained on a returned handle, if any. */
+    external fun initializationError(handle: Long): String?
 
     /** Must be called on [dispatcher]. */
     external fun closeCatalog(handle: Long)
@@ -176,7 +282,9 @@ object CatalogDb {
         return HeaderInfo(flags = v[1], pageSize = v[2], odsMajor = v[3], odsMinor = v[4])
     }
 
-    fun volumes(handle: Long): List<Volume> {
+    fun volumes(session: CatalogSession): List<Volume> {
+        requireCurrent(session)
+        val handle = session.nativeHandle
         val base = listVolumes(handle).map { row ->
             Volume(
                 id = row[0]?.toLongOrNull() ?: 0L,
@@ -193,7 +301,7 @@ object CatalogDb {
         if (version == null || version < 25) return base
 
         val spaces = query(
-            handle,
+            session,
             "SELECT CAST(VOLUME_ID AS VARCHAR(20)), CAST(TOTAL_SPACE AS VARCHAR(20)), " +
                     "CAST(FREE_SPACE AS VARCHAR(20)) FROM VOLUMES"
         ).associate { row ->
@@ -237,16 +345,20 @@ object CatalogDb {
     private external fun nativeQuery(handle: Long, sql: String): Array<Array<String?>>
 
     /** Generic string query (see nativeQuery); SQL is built only from ids. */
-    fun query(handle: Long, sql: String): List<List<String?>> =
-        nativeQuery(handle, sql).map { it.toList() }
+    fun query(session: CatalogSession, sql: String): List<List<String?>> {
+        requireCurrent(session)
+        return nativeQuery(session.nativeHandle, sql).map { it.toList() }
+    }
 
     /** PATH_ID of a volume's synthetic root folder (empty name, no parent). */
-    fun rootPathId(handle: Long, volumeId: Long): Long =
-        query(
-            handle,
+    fun rootPathId(session: CatalogSession, volumeId: Long): Long {
+        requireCurrent(session)
+        return query(
+            session,
             "SELECT CAST(PATH_ID AS VARCHAR(20)) FROM PATHS " +
                     "WHERE VOLUME_ID = $volumeId AND FATHER_ID IS NULL"
         ).first()[0]!!.toLong()
+    }
 
     /**
      * Contents of one folder: sub-folders first, then files.
@@ -261,19 +373,20 @@ object CatalogDb {
      * child because FILES.PATH_ID has no index.
      */
     fun entries(
-        handle: Long,
+        session: CatalogSession,
         volumeId: Long,
         parentId: Long,
         includeFolderSizes: Boolean = true,
     ): List<Entry> {
+        requireCurrent(session)
         val folderRows = query(
-            handle,
+            session,
             "SELECT CAST(PATH_ID AS VARCHAR(20)), CAST(PATH_NAME AS VARCHAR(1000)) " +
                     "FROM PATHS WHERE VOLUME_ID = $volumeId AND FATHER_ID = $parentId " +
                     "ORDER BY UPPER(PATH_NAME)"
         )
         val sizes = if (includeFolderSizes) {
-            childFolderSizes(handle, volumeId, parentId)
+            childFolderSizes(session, volumeId, parentId)
         } else {
             emptyMap()
         }
@@ -289,7 +402,7 @@ object CatalogDb {
         }
 
         val files = query(
-            handle,
+            session,
             "SELECT CAST(FILE_ID AS VARCHAR(20)), CAST(FILE_NAME AS VARCHAR(1000)), " +
                     "CAST(FILE_SIZE AS VARCHAR(20)), CAST(FILE_DATETIME AS VARCHAR(32)), FILE_EXT " +
                     "FROM FILES WHERE PATH_ID = $parentId AND PATH_FILE_ID IS NULL " +
@@ -310,30 +423,34 @@ object CatalogDb {
     /** Recursive byte size of each direct child folder of [parentId]. The
      *  result contains only roots that have at least one joined FILES row;
      *  callers use 0 B for the rest (empty folders or a NULL size). */
-    private fun childFolderSizes(handle: Long, volumeId: Long, parentId: Long): Map<Long, Long> =
-        query(
-            handle,
-            "WITH RECURSIVE TREE (ROOT_ID, PATH_ID) AS (" +
-                    "  SELECT P.PATH_ID, P.PATH_ID FROM PATHS P " +
-                    "  WHERE P.VOLUME_ID = $volumeId AND P.FATHER_ID = $parentId " +
-                    "  UNION ALL " +
-                    "  SELECT T.ROOT_ID, P.PATH_ID FROM PATHS P " +
-                    "  JOIN TREE T ON P.FATHER_ID = T.PATH_ID" +
-                    ") " +
-                    "SELECT CAST(T.ROOT_ID AS VARCHAR(20)), " +
-                    "CAST(CAST(COALESCE(SUM(F.FILE_SIZE), 0) AS BIGINT) AS VARCHAR(20)) " +
-                    "FROM TREE T JOIN FILES F ON F.PATH_ID = T.PATH_ID " +
-                    "GROUP BY T.ROOT_ID"
-        ).associate { row ->
+    private fun childFolderSizes(
+        session: CatalogSession,
+        volumeId: Long,
+        parentId: Long,
+    ): Map<Long, Long> = query(
+        session,
+        "WITH RECURSIVE TREE (ROOT_ID, PATH_ID) AS (" +
+                "  SELECT P.PATH_ID, P.PATH_ID FROM PATHS P " +
+                "  WHERE P.VOLUME_ID = $volumeId AND P.FATHER_ID = $parentId " +
+                "  UNION ALL " +
+                "  SELECT T.ROOT_ID, P.PATH_ID FROM PATHS P " +
+                "  JOIN TREE T ON P.FATHER_ID = T.PATH_ID" +
+                ") " +
+                "SELECT CAST(T.ROOT_ID AS VARCHAR(20)), " +
+                "CAST(CAST(COALESCE(SUM(F.FILE_SIZE), 0) AS BIGINT) AS VARCHAR(20)) " +
+                "FROM TREE T JOIN FILES F ON F.PATH_ID = T.PATH_ID " +
+                "GROUP BY T.ROOT_ID"
+    ).associate { row ->
             row[0]!!.toLong() to (row[1]?.toLongOrNull() ?: 0L)
         }
 
     /** Audio tags for [fileId], or null when the catalog has no metadata row.
      *  Zero numeric values mean "not recorded" except length, which the
      *  desktop dialog always displays. */
-    fun audioMetadata(handle: Long, fileId: Long): AudioMetadata? {
+    fun audioMetadata(session: CatalogSession, fileId: Long): AudioMetadata? {
+        requireCurrent(session)
         val row = query(
-            handle,
+            session,
             "SELECT TRACK_TITLE, TRACK_ARTIST, TRACK_ALBUM, " +
                     "CAST(TRACK_YEAR AS VARCHAR(20)), TRACK_COMMENT, " +
                     "CAST(TRACK_NUMBER AS VARCHAR(20)), TRACK_GENRE, " +
@@ -367,9 +484,9 @@ object CatalogDb {
      * All PATHS rows keyed by id. Loaded once per search: 4k paths for the
      * test catalog, cheap compared to the result query.
      */
-    private fun pathIndex(handle: Long): Map<Long, PathNode> =
+    private fun pathIndex(session: CatalogSession): Map<Long, PathNode> =
         query(
-            handle,
+            session,
             "SELECT CAST(PATH_ID AS VARCHAR(20)), CAST(VOLUME_ID AS VARCHAR(20)), " +
                     "CAST(PATH_NAME AS VARCHAR(1000)), CAST(FATHER_ID AS VARCHAR(20)) " +
                     "FROM PATHS"
@@ -398,13 +515,14 @@ object CatalogDb {
      * literal (single quotes doubled), never concatenated unescaped.
      * Returns at most [limit] hits; callers show a "first N" hint.
      */
-    fun search(handle: Long, term: String, limit: Int = 500): List<SearchHit> {
+    fun search(session: CatalogSession, term: String, limit: Int = 500): List<SearchHit> {
+        requireCurrent(session)
         val needle = term.trim().take(200)
         if (needle.isEmpty()) return emptyList()
         val escaped = needle.replace("'", "''")
 
         val rows = query(
-            handle,
+            session,
             "SELECT FIRST $limit CAST(FILE_ID AS VARCHAR(20)), " +
                     "CAST(FILE_NAME AS VARCHAR(1000)), CAST(FILE_SIZE AS VARCHAR(20)), " +
                     "CAST(FILE_DATETIME AS VARCHAR(32)), FILE_EXT, CAST(PATH_ID AS VARCHAR(20)) " +
@@ -414,8 +532,8 @@ object CatalogDb {
         )
         if (rows.isEmpty()) return emptyList()
 
-        val paths = pathIndex(handle)
-        val volumeNames = volumes(handle).associate { it.id to it.name }
+        val paths = pathIndex(session)
+        val volumeNames = volumes(session).associate { it.id to it.name }
 
         return rows.map { row ->
             val pathId = row[5]!!.toLong()
