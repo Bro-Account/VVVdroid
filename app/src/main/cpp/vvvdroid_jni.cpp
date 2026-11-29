@@ -229,8 +229,9 @@ Java_com_vvvdroid_app_CatalogDb_openCatalog(JNIEnv* env, jclass, jstring jDbPath
 }
 
 // ---------------------------------------------------------------------------
-// dbVersion(handle) -> e.g. "23" or "24" (ODS 13 schema versions; both are
-// readable - the desktop upgrades 23 -> 24. The app reports whatever the
+// dbVersion(handle) -> e.g. "23", "24" or "25" (ODS 13 schema versions;
+// all readable. The desktop upgrades older schemas; 25 adds the nullable
+// VOLUMES.TOTAL_SPACE/FREE_SPACE columns. The app reports whatever the
 // catalog stores and never enforces a fixed number.)
 // ---------------------------------------------------------------------------
 JNIEXPORT jstring JNICALL

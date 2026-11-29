@@ -15,7 +15,22 @@ object CatalogDb {
         val physicalPath: String?,
         val catalogDate: String?,
         val lastUpdateDate: String?,
-    )
+        // Filesystem capacity captured at catalog/update time (schema 25).
+        // Null for older catalogs, unavailable drives, or partial snapshots.
+        val totalSpace: Long? = null,
+        val freeSpace: Long? = null,
+    ) {
+        val usedSpace: Long?
+            get() = if (totalSpace != null && freeSpace != null) totalSpace - freeSpace else null
+
+        val usedPercent: Int?
+            get() {
+                val total = totalSpace ?: return null
+                val used = usedSpace ?: return null
+                if (total <= 0) return null
+                return (used.toDouble() * 100.0 / total + 0.5).toInt()
+            }
+    }
 
     /** One row in a folder listing. */
     data class Entry(
@@ -40,9 +55,9 @@ object CatalogDb {
     external fun listVolumes(handle: Long): Array<Array<String?>>
 
     /**
-     * Returns the DB_VERSION of the catalog: 23-24 (both readable; the
-     * desktop upgrades 23 -> 24). The app displays whatever it finds and
-     * never enforces a fixed number.
+     * Returns the DB_VERSION of the catalog: 23-25 are readable (the desktop
+     * upgrades older schemas; 25 adds nullable VOLUMES.TOTAL_SPACE/FREE_SPACE).
+     * The app displays whatever it finds and never enforces a fixed number.
      */
     external fun dbVersion(handle: Long): String
 
@@ -86,8 +101,8 @@ object CatalogDb {
         return HeaderInfo(flags = v[1], pageSize = v[2], odsMajor = v[3], odsMinor = v[4])
     }
 
-    fun volumes(handle: Long): List<Volume> =
-        listVolumes(handle).map { row ->
+    fun volumes(handle: Long): List<Volume> {
+        val base = listVolumes(handle).map { row ->
             Volume(
                 id = row[0]?.toLongOrNull() ?: 0L,
                 name = row[1].orEmpty(),
@@ -97,6 +112,23 @@ object CatalogDb {
                 lastUpdateDate = row[5],
             )
         }
+        // TOTAL_SPACE/FREE_SPACE arrived with schema 25; older catalogs lack
+        // the columns, so don't even issue that query for them.
+        val version = dbVersion(handle).trim().toIntOrNull()
+        if (version == null || version < 25) return base
+
+        val spaces = query(
+            handle,
+            "SELECT CAST(VOLUME_ID AS VARCHAR(20)), CAST(TOTAL_SPACE AS VARCHAR(20)), " +
+                    "CAST(FREE_SPACE AS VARCHAR(20)) FROM VOLUMES"
+        ).associate { row ->
+            row[0]!!.toLong() to (row[1]?.toLongOrNull() to row[2]?.toLongOrNull())
+        }
+        return base.map { volume ->
+            val space = spaces[volume.id]
+            volume.copy(totalSpace = space?.first, freeSpace = space?.second)
+        }
+    }
 
     /** One path row, used to rebuild display paths for search results. */
     data class PathNode(val volumeId: Long, val name: String, val fatherId: Long?)

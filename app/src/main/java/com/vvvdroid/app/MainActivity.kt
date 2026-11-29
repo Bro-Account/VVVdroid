@@ -1010,6 +1010,21 @@ private fun App(
                                             }
                                         }
                                         if (meta.isNotEmpty()) Text(meta, fontSize = 12.sp)
+                                        val spaceMeta = buildString {
+                                            val total = v.totalSpace
+                                            val free = v.freeSpace
+                                            if (total != null && free != null) {
+                                                append("Space snapshot: ${formatSize(total)} total")
+                                                append(" · ${formatSize(free)} free")
+                                                v.usedSpace?.let {
+                                                    append(" · ${formatSize(it)} used")
+                                                }
+                                                v.usedPercent?.let { append(" ($it%)") }
+                                            }
+                                        }
+                                        if (spaceMeta.isNotEmpty()) {
+                                            Text(spaceMeta, fontSize = 12.sp)
+                                        }
                                         v.description?.takeIf { it.isNotBlank() }?.let {
                                             Text(it, fontSize = 12.sp)
                                         }
