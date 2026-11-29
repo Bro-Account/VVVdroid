@@ -46,6 +46,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.Locale
 
 class MainActivity : ComponentActivity() {
 
@@ -240,10 +241,25 @@ private fun pathFromDescriptor(context: Context, uri: Uri): String? {
 /** Maximum number of search hits shown; the UI says when it is truncated. */
 private const val SEARCH_LIMIT = 500
 
-private fun formatSize(bytes: Long): String = when {
-    bytes >= 1L shl 30 -> "%.1f GB".format(bytes / (1L shl 30).toDouble())
-    bytes >= 1L shl 20 -> "%.0f MB".format(bytes / (1L shl 20).toDouble())
-    else -> "%.0f KB".format(bytes / 1024.0)
+/** Binary multiples (IEC): KiB = 1024 B, MiB = 1024 KiB, etc. One decimal
+ *  for scaled values, matching eVVVolved's HumanReadableFileSize(). */
+private fun formatSize(bytes: Long): String {
+    if (bytes < 1024) return String.format(Locale.getDefault(), "%,d B", bytes)
+
+    val units = arrayOf("KiB", "MiB", "GiB", "TiB", "PiB")
+    var value = bytes.toDouble()
+    var unit = -1
+    while (value >= 1024.0 && unit < units.lastIndex) {
+        value /= 1024.0
+        unit++
+    }
+    // Rounding to one decimal can push the value over the next unit; don't
+    // print "1024.0 MiB" when "1.0 GiB" is the clearer representation.
+    while (value >= 1023.95 && unit < units.lastIndex) {
+        value /= 1024.0
+        unit++
+    }
+    return String.format(Locale.getDefault(), "%.1f %s", value, units[unit])
 }
 
 /** Copies [source] to [dest], reporting progress at most every 32 MB. */
