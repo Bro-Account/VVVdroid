@@ -38,7 +38,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -1226,7 +1229,12 @@ private fun App(
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         TextButton(onClick = { settingsOpen = false }) { Text("← Back") }
                         Spacer(Modifier.weight(1f))
-                        Text("Settings", fontSize = 22.sp, fontWeight = FontWeight.Bold)
+                        Text(
+                            "Settings",
+                            fontSize = 22.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.semantics { heading() },
+                        )
                     }
 
                     Text("Display", fontWeight = FontWeight.SemiBold)
@@ -1244,6 +1252,9 @@ private fun App(
                                 )
                             }
                             Switch(
+                                modifier = Modifier.semantics {
+                                    contentDescription = "Show folder sizes"
+                                },
                                 checked = showFolderSizes,
                                 onCheckedChange = { enabled ->
                                     showFolderSizes = enabled
@@ -1344,12 +1355,21 @@ private fun App(
                             fontSize = 12.sp,
                         )
 
-                        Text(status)
+                        Text(
+                            status,
+                            modifier = Modifier.semantics {
+                                liveRegion = LiveRegionMode.Polite
+                            },
+                        )
 
                         // History is deliberately last: adding entries must
                         // never move the path field or picker controls.
                         if (recent.isNotEmpty()) {
-                            Text("Recent catalogs", fontWeight = FontWeight.SemiBold)
+                            Text(
+                                "Recent catalogs",
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.semantics { heading() },
+                            )
                             recent.forEach { item ->
                                 Card(
                                     modifier = Modifier.fillMaxWidth().clickable {
@@ -1477,7 +1497,12 @@ private fun App(
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Column(Modifier.weight(1f)) {
-                                Text("Volumes", fontSize = 22.sp, fontWeight = FontWeight.Bold)
+                                Text(
+                                    "Volumes",
+                                    fontSize = 22.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.semantics { heading() },
+                                )
                                 Text(
                                     catalogName.ifBlank { File(dbPath).name },
                                     fontSize = 12.sp,
@@ -1491,7 +1516,12 @@ private fun App(
                                 status = "Catalog closed."
                             }) { Text("Close") }
                             Box {
-                                TextButton(onClick = { volumeMenuOpen = true }) { Text("⋮") }
+                                TextButton(
+                                    onClick = { volumeMenuOpen = true },
+                                    modifier = Modifier.semantics {
+                                        contentDescription = "More options"
+                                    },
+                                ) { Text("⋮") }
                                 DropdownMenu(
                                     expanded = volumeMenuOpen,
                                     onDismissRequest = { volumeMenuOpen = false },
@@ -1512,6 +1542,9 @@ private fun App(
                             fontSize = 12.sp,
                             maxLines = 3,
                             overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.semantics {
+                                liveRegion = LiveRegionMode.Polite
+                            },
                         )
                         StorageAccessWarning(hasAllFiles, catalogOpen = true)
 
@@ -1599,7 +1632,9 @@ private fun App(
 
                     Text(
                         crumbs.last().title,
-                        fontSize = 22.sp, fontWeight = FontWeight.Bold,
+                        fontSize = 22.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.semantics { heading() },
                     )
                     if (crumbs.size > 1) {
                         Text(
