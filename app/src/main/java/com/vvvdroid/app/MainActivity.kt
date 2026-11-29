@@ -1223,6 +1223,11 @@ private fun App(
                                 )
                             }
                             TextButton(onClick = { searchOpen = true }) { Text("Search") }
+                            TextButton(onClick = {
+                                val removed = closeOpen()
+                                status = if (removed) "Catalog closed — private copy deleted."
+                                else "Catalog closed."
+                            }) { Text("Close") }
                             Box {
                                 TextButton(onClick = { volumeMenuOpen = true }) { Text("⋮") }
                                 DropdownMenu(
@@ -1238,11 +1243,6 @@ private fun App(
                                     )
                                 }
                             }
-                            TextButton(onClick = {
-                                val removed = closeOpen()
-                                status = if (removed) "Catalog closed — private copy deleted."
-                                else "Catalog closed."
-                            }) { Text("Close") }
                         }
 
                         Text(
