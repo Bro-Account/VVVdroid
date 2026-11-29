@@ -35,6 +35,11 @@
 .PARAMETER WaitSeconds
     How long to wait for the app to report a result (copy mode needs more).
 
+.PARAMETER Gpu
+    Emulator graphics backend. Defaults to swiftshader: the API 37 image's
+    host-GPU path stalled the renderer on this machine, while software
+    graphics stayed responsive. Use -Gpu auto on hosts where host GPU works.
+
 .PARAMETER NoBuild
     Skip the Gradle build (use the existing APK).
 
@@ -53,6 +58,7 @@ param(
     [string]$Mode = "auto",
     [string]$Open,
     [int]$WaitSeconds = 120,
+    [string]$Gpu = "swiftshader",
     [switch]$NoBuild
 )
 
@@ -146,9 +152,10 @@ if (-not $device) {
     Write-Host "Starting emulator $Avd (this takes a minute)..."
     Start-Process -FilePath $Emu -ArgumentList @(
         "-avd", $Avd,
+        "-no-snapshot-load",
         "-no-snapshot-save",
         "-no-boot-anim",
-        "-gpu", "auto"
+        "-gpu", $Gpu
     ) | Out-Null
     if (-not (Wait-Boot)) { throw "Emulator did not finish booting in time (adb: $Adb devices)." }
     $device = Get-Device
