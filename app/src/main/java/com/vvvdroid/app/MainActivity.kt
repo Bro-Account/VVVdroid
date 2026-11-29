@@ -387,6 +387,13 @@ private fun App(
     var searchLoading by remember { mutableStateOf(false) }
     var searchHitInfo by remember { mutableStateOf<CatalogDb.SearchHit?>(null) }
 
+    // Application settings are a full-screen level, like search. The folder
+    // size option persists across launches and is on by default (desktop
+    // parity); turning it off is the escape hatch for very large trees.
+    var settingsOpen by rememberSaveable { mutableStateOf(false) }
+    var showFolderSizes by rememberSaveable { mutableStateOf(true) }
+    var volumeMenuOpen by remember { mutableStateOf(false) }
+
     val focusManager = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
 
@@ -719,7 +726,7 @@ private fun App(
 
     // Folder contents of the current screen, loaded off the UI thread. The
     // catalog cannot change while attached, so each folder is queried once.
-    LaunchedEffect(handle, crumbs) {
+    LaunchedEffect(handle, crumbs, showFolderSizes) {
         val h = handle
         val crumb = crumbs.lastOrNull()
         if (h == null || crumb == null) {
@@ -739,7 +746,7 @@ private fun App(
         entries = emptyList()
         val loaded = try {
             withContext(Dispatchers.IO) {
-                CatalogDb.entries(h, key.first, key.second, includeFolderSizes = true)
+                CatalogDb.entries(h, key.first, key.second, includeFolderSizes = showFolderSizes)
             }
         } catch (e: Throwable) {
             activity.runOnUiThread { status = "Listing failed: ${e.message}" }
@@ -773,9 +780,12 @@ private fun App(
         if (found != null) searchHits = found
     }
 
-    BackHandler(enabled = crumbs.isNotEmpty() || searchOpen) {
-        if (crumbs.isNotEmpty()) crumbs = crumbs.dropLast(1)
-        else closeSearch()
+    BackHandler(enabled = settingsOpen || crumbs.isNotEmpty() || searchOpen) {
+        when {
+            settingsOpen -> settingsOpen = false
+            crumbs.isNotEmpty() -> crumbs = crumbs.dropLast(1)
+            searchOpen -> closeSearch()
+        }
     }
 
     MaterialTheme(
@@ -787,7 +797,45 @@ private fun App(
             modifier = Modifier.fillMaxSize(),
             color = MaterialTheme.colorScheme.background,
         ) {
-            if (crumbs.isEmpty()) {
+            if (settingsOpen) {
+                Column(
+                    modifier = Modifier.fillMaxSize()
+                        .windowInsetsPadding(WindowInsets.safeDrawing)
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        TextButton(onClick = { settingsOpen = false }) { Text("← Back") }
+                        Spacer(Modifier.weight(1f))
+                        Text("Settings", fontSize = 22.sp, fontWeight = FontWeight.Bold)
+                    }
+
+                    Text("Display", fontWeight = FontWeight.SemiBold)
+                    Card(modifier = Modifier.fillMaxWidth()) {
+                        Row(
+                            modifier = Modifier.padding(16.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text("Show folder sizes", fontWeight = FontWeight.SemiBold)
+                                Text(
+                                    "Calculate recursive sizes while browsing. Turn this " +
+                                            "off for very large folder trees.",
+                                    fontSize = 12.sp,
+                                )
+                            }
+                            Switch(
+                                checked = showFolderSizes,
+                                onCheckedChange = { enabled ->
+                                    showFolderSizes = enabled
+                                    entriesCache.clear()
+                                    entries = emptyList()
+                                },
+                            )
+                        }
+                    }
+                }
+            } else if (crumbs.isEmpty()) {
                 if (handle == null) {
                     Column(
                         modifier = Modifier.fillMaxSize()
@@ -795,13 +843,18 @@ private fun App(
                             .padding(16.dp),
                         verticalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
-                        Text(
-                            "VVVdroid " + try {
-                                activity.packageManager
-                                    .getPackageInfo(activity.packageName, 0).versionName
-                            } catch (_: Exception) { "" },
-                            fontSize = 24.sp, fontWeight = FontWeight.Bold,
-                        )
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                "VVVdroid " + try {
+                                    activity.packageManager
+                                        .getPackageInfo(activity.packageName, 0).versionName
+                                } catch (_: Exception) { "" },
+                                modifier = Modifier.weight(1f),
+                                fontSize = 24.sp,
+                                fontWeight = FontWeight.Bold,
+                            )
+                            TextButton(onClick = { settingsOpen = true }) { Text("Settings") }
+                        }
 
                         if (!hasAllFiles) {
                             Button(onClick = {
@@ -973,6 +1026,21 @@ private fun App(
                                 )
                             }
                             TextButton(onClick = { searchOpen = true }) { Text("Search") }
+                            Box {
+                                TextButton(onClick = { volumeMenuOpen = true }) { Text("⋮") }
+                                DropdownMenu(
+                                    expanded = volumeMenuOpen,
+                                    onDismissRequest = { volumeMenuOpen = false },
+                                ) {
+                                    DropdownMenuItem(
+                                        text = { Text("Settings") },
+                                        onClick = {
+                                            volumeMenuOpen = false
+                                            settingsOpen = true
+                                        },
+                                    )
+                                }
+                            }
                             TextButton(onClick = {
                                 val removed = closeOpen()
                                 status = if (removed) "Catalog closed — private copy deleted."
