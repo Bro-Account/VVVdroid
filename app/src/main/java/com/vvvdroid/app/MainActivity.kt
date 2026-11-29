@@ -357,6 +357,9 @@ private fun App(
 
     // read-write catalog waiting for the user's decision
     var rwPromptPath by remember { mutableStateOf<String?>(null) }
+    // in-place open failed; a private copy is offered as a fallback
+    var copyPromptPath by remember { mutableStateOf<String?>(null) }
+    var copyPromptError by remember { mutableStateOf("") }
     // provider stream waiting for the user's consent to be copied
     var streamPrompt by remember { mutableStateOf<StreamSource?>(null) }
     var copying by remember { mutableStateOf(false) }
@@ -450,6 +453,8 @@ private fun App(
         handle = null
         volumes = emptyList()
         streamPrompt = null
+        copyPromptPath = null
+        copyPromptError = ""
 
         val copy = openCopyPath
         if (copy != null) {
@@ -483,6 +488,9 @@ private fun App(
                             "in place; the engine may modify it and trigger a re-sync."
             }
         } catch (e: Throwable) {
+            // A failure after attach (e.g. while reading SERVICE) must not
+            // leave a half-open native handle behind.
+            handle?.let { h -> try { CatalogDb.closeCatalog(h) } catch (_: Throwable) {} }
             handle = null
             volumes = emptyList()
             if (privateCopy) {
@@ -492,13 +500,21 @@ private fun App(
                 if (dbPath == path) dbPath = ""
             }
             val detail = e.message.orEmpty()
-            status = when {
-                detail.contains("in use", ignoreCase = true) ||
-                        detail.contains("lock", ignoreCase = true) ||
-                        detail.contains("shared", ignoreCase = true) ->
-                    "The catalog may be open in another program. Close it " +
-                            "there and try again. ($detail)"
-                else -> "Open failed: $detail"
+            val inUse = detail.contains("in use", ignoreCase = true) ||
+                    detail.contains("lock", ignoreCase = true) ||
+                    detail.contains("shared", ignoreCase = true)
+            status = if (inUse) {
+                "The catalog may be open in another program. Close it " +
+                        "there and try again. ($detail)"
+            } else {
+                "Open failed: $detail"
+            }
+            // Copying is a fallback for storage/provider failures, not for a
+            // catalog another process is actively using (that copy could be
+            // inconsistent).
+            if (!privateCopy && !inUse && File(path).isFile) {
+                copyPromptError = detail
+                copyPromptPath = path
             }
         }
     }
@@ -889,13 +905,6 @@ private fun App(
                             ) { Text("Open") }
                         }
 
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            OutlinedButton(
-                                enabled = dbPath.isNotBlank() && !copying,
-                                onClick = { beginCopy(dbPath.trim()) },
-                            ) { Text("Copy to app storage") }
-                        }
-
                         if (copying) {
                             if (copyPercent < 0) {
                                 LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
@@ -1232,6 +1241,40 @@ private fun App(
                         TextButton(onClick = {
                             rwPromptPath = null
                             status = "Open cancelled."
+                        }) { Text("Cancel") }
+                    },
+                )
+            }
+
+            val fallbackPath = copyPromptPath
+            if (fallbackPath != null) {
+                val size = File(fallbackPath).length()
+                AlertDialog(
+                    onDismissRequest = {
+                        copyPromptPath = null
+                        copyPromptError = ""
+                    },
+                    title = { Text("Open a private copy?") },
+                    text = {
+                        Text(
+                            "Opening the catalog in place failed:\n" +
+                                    copyPromptError + "\n\n" +
+                                    "A private copy in app storage may work. It needs " +
+                                    "${formatSize(size)} of space and is deleted when you " +
+                                    "close the catalog; the original stays untouched."
+                        )
+                    },
+                    confirmButton = {
+                        Button(onClick = {
+                            copyPromptPath = null
+                            copyPromptError = ""
+                            beginCopy(fallbackPath)
+                        }) { Text("Copy & open") }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = {
+                            copyPromptPath = null
+                            copyPromptError = ""
                         }) { Text("Cancel") }
                     },
                 )
