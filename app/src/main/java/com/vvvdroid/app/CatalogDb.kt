@@ -132,14 +132,39 @@ object CatalogDb {
      * Every folder also has a row in FILES whose PATH_FILE_ID points to its
      * own PATHS.PATH_ID, so those rows are excluded from the file query;
      * folder names come from PATHS (the authoritative tree).
+     *
+     * When [includeFolderSizes] is true, one recursive CTE computes the size
+     * of every direct child at once (same query shape as eVVVolved). Calling
+     * SP_GET_PHYS_FOLDER_SIZE_RECURSE once per child would scan FILES once per
+     * child because FILES.PATH_ID has no index.
      */
-    fun entries(handle: Long, volumeId: Long, parentId: Long): List<Entry> {
-        val folders = query(
+    fun entries(
+        handle: Long,
+        volumeId: Long,
+        parentId: Long,
+        includeFolderSizes: Boolean = true,
+    ): List<Entry> {
+        val folderRows = query(
             handle,
             "SELECT CAST(PATH_ID AS VARCHAR(20)), CAST(PATH_NAME AS VARCHAR(1000)) " +
                     "FROM PATHS WHERE VOLUME_ID = $volumeId AND FATHER_ID = $parentId " +
                     "ORDER BY UPPER(PATH_NAME)"
-        ).map { Entry(it[0]!!.toLong(), it[1].orEmpty(), true, null, null, null) }
+        )
+        val sizes = if (includeFolderSizes) {
+            childFolderSizes(handle, volumeId, parentId)
+        } else {
+            emptyMap()
+        }
+        val folders = folderRows.map {
+            Entry(
+                id = it[0]!!.toLong(),
+                name = it[1].orEmpty(),
+                isFolder = true,
+                size = if (includeFolderSizes) sizes[it[0]!!.toLong()] ?: 0L else null,
+                date = null,
+                ext = null,
+            )
+        }
 
         val files = query(
             handle,
@@ -159,6 +184,27 @@ object CatalogDb {
         }
         return folders + files
     }
+
+    /** Recursive byte size of each direct child folder of [parentId]. The
+     *  result contains only roots that have at least one joined FILES row;
+     *  callers use 0 B for the rest (empty folders or a NULL size). */
+    private fun childFolderSizes(handle: Long, volumeId: Long, parentId: Long): Map<Long, Long> =
+        query(
+            handle,
+            "WITH RECURSIVE TREE (ROOT_ID, PATH_ID) AS (" +
+                    "  SELECT P.PATH_ID, P.PATH_ID FROM PATHS P " +
+                    "  WHERE P.VOLUME_ID = $volumeId AND P.FATHER_ID = $parentId " +
+                    "  UNION ALL " +
+                    "  SELECT T.ROOT_ID, P.PATH_ID FROM PATHS P " +
+                    "  JOIN TREE T ON P.FATHER_ID = T.PATH_ID" +
+                    ") " +
+                    "SELECT CAST(T.ROOT_ID AS VARCHAR(20)), " +
+                    "CAST(COALESCE(SUM(F.FILE_SIZE), 0) AS VARCHAR(20)) " +
+                    "FROM TREE T JOIN FILES F ON F.PATH_ID = T.PATH_ID " +
+                    "GROUP BY T.ROOT_ID"
+        ).associate { row ->
+            row[0]!!.toLong() to (row[1]?.toLongOrNull() ?: 0L)
+        }
 
     /**
      * All PATHS rows keyed by id. Loaded once per search: 4k paths for the

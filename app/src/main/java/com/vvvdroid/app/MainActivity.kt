@@ -370,6 +370,12 @@ private fun App(
     var crumbs by remember { mutableStateOf<List<Crumb>>(emptyList()) }
     var entries by remember { mutableStateOf<List<CatalogDb.Entry>>(emptyList()) }
     var entriesLoading by remember { mutableStateOf(false) }
+    // An attached catalog is read-only, so a listing cannot change. Cache
+    // every visited folder (including its recursive sizes): going back must
+    // not recompute the tree, and closing must do no listing work at all.
+    val entriesCache = remember(handle) {
+        mutableMapOf<Pair<Long, Long>, List<CatalogDb.Entry>>()
+    }
     var fileInfo by remember { mutableStateOf<CatalogDb.Entry?>(null) }
 
     // search state: [searchOpen] shows the search screen, [searchQuery] is the
@@ -703,7 +709,8 @@ private fun App(
         openIncoming(uri)
     }
 
-    // Folder contents of the current screen, loaded off the UI thread.
+    // Folder contents of the current screen, loaded off the UI thread. The
+    // catalog cannot change while attached, so each folder is queried once.
     LaunchedEffect(handle, crumbs) {
         val h = handle
         val crumb = crumbs.lastOrNull()
@@ -711,21 +718,30 @@ private fun App(
             entries = emptyList()
             return@LaunchedEffect
         }
+        val key = when (crumb) {
+            is Crumb.Volume -> crumb.id to crumb.rootId
+            is Crumb.Folder -> crumb.volumeId to crumb.id
+        }
+        entriesCache[key]?.let { cached ->
+            entries = cached
+            entriesLoading = false
+            return@LaunchedEffect
+        }
         entriesLoading = true
         entries = emptyList()
         val loaded = try {
             withContext(Dispatchers.IO) {
-                when (crumb) {
-                    is Crumb.Volume -> CatalogDb.entries(h, crumb.id, crumb.rootId)
-                    is Crumb.Folder -> CatalogDb.entries(h, crumb.volumeId, crumb.id)
-                }
+                CatalogDb.entries(h, key.first, key.second, includeFolderSizes = true)
             }
         } catch (e: Throwable) {
             activity.runOnUiThread { status = "Listing failed: ${e.message}" }
             null
         }
         entriesLoading = false
-        if (loaded != null) entries = loaded
+        if (loaded != null) {
+            entriesCache[key] = loaded
+            entries = loaded
+        }
     }
 
     // Search runs off the UI thread; [searchQuery] doubles as the trigger and
@@ -1063,6 +1079,10 @@ private fun App(
                                     val meta = buildString {
                                         if (e.isFolder) {
                                             append("folder")
+                                            e.size?.let {
+                                                append(" · ")
+                                                append(formatSize(it))
+                                            }
                                         } else {
                                             e.size?.let { append(formatSize(it)) }
                                             e.date?.takeIf { it.isNotBlank() }?.let {
