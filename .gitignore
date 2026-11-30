@@ -24,9 +24,11 @@ scripts/fbkit/
 *.apk
 Screenshot_*
 
-# ...except images that belong to the docs
+# ...except images that belong to the docs or shipped app assets
 !docs/*.jpg
 !docs/*.png
+!app/src/main/res/drawable-nodpi/ic_launcher_foreground.png
+!app/src/main/assets/licenses/vvv-icon-256.png
 
 # Local test data: real catalog excerpts, never published
 test/

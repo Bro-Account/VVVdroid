@@ -51,9 +51,11 @@ them once.
 
 ## Status
 
-Working prototype: open a catalog (in place or as a private copy), list
-volumes, browse folders and files, show file info, search file names across
-all volumes. Planned next: catalog Android storage into a volume.
+Version 0.6 opens catalogs in place or as a private copy, browses volumes,
+folders and files, shows file info and stored audio tags, searches file names
+across all volumes, and supports file-manager hand-offs, recent catalogs,
+storage-access controls and display settings. Cataloging Android storage into
+a volume is planned for a future release.
 
 Folder listings come from the `PATHS` tree (`VOLUME_ID` + `FATHER_ID`) and
 the files attached to that path (`FILES.PATH_ID`); a folder's own `FILES`
@@ -108,6 +110,10 @@ through `run-as` and verifies that all test-catalog MD5s remain unchanged.
 VVVdroid is free software: you can redistribute it and/or modify it under the
 terms of the GNU General Public License as published by the Free Software
 Foundation, version 2 (see [`LICENSE`](LICENSE)).
+
+The launcher icon derives from VVV/eVVVolved's `vvv-icon-256.png`
+(https://github.com/svenvarkel/vvv), also GPL-2.0; its source and notice are
+included under `app/src/main/assets/licenses/`.
 
 Firebird is bundled under the InterBase Public License / Initial
 Developer's Public License. The full texts ship inside the APK and in this

@@ -1,0 +1,8 @@
+VVV launcher icon
+
+Derived from vvv-icon-256.png from the VVV / eVVVolved desktop project:
+https://github.com/svenvarkel/vvv
+
+The original icon is distributed under the GNU General Public License,
+version 2. See the repository's LICENSE file. The Android adaptive-icon
+foreground is a centered, inset rendering of that source image.

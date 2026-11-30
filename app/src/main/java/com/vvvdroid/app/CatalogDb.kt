@@ -291,8 +291,10 @@ object CatalogDb {
                 name = row[1].orEmpty(),
                 description = row[2],
                 physicalPath = row[3],
-                catalogDate = row[4],
-                lastUpdateDate = row[5],
+                // Catalog timestamps have second precision in the UI; the
+                // SQL CAST adds Firebird's fractional ".0000" suffix.
+                catalogDate = row[4]?.take(19),
+                lastUpdateDate = row[5]?.take(19),
             )
         }
         // TOTAL_SPACE/FREE_SPACE arrived with schema 25; older catalogs lack
