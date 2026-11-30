@@ -22,11 +22,13 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -46,6 +48,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
@@ -478,6 +481,325 @@ private fun copyUriWithProgress(
         }
     }
     onProgress(copied, total)
+}
+
+/** Experimental tablet layout: persistent volume/path navigation alongside
+ *  the selected folder contents. Phone screens continue to use crumbs. */
+@Composable
+private fun TabletCatalogLayout(
+    catalogName: String,
+    status: String,
+    volumes: List<CatalogDb.Volume>,
+    crumbs: List<Crumb>,
+    entries: List<CatalogDb.Entry>,
+    entriesLoading: Boolean,
+    masterWidth: Dp,
+    compactHeight: Boolean,
+    onSearch: () -> Unit,
+    onClose: () -> Unit,
+    onSettings: () -> Unit,
+    onVolume: (CatalogDb.Volume) -> Unit,
+    onPath: (Int) -> Unit,
+    onUp: () -> Unit,
+    onEntry: (CatalogDb.Entry) -> Unit,
+) {
+    var menuOpen by remember { mutableStateOf(false) }
+    var statusOpen by remember { mutableStateOf(false) }
+    var masterTab by remember { mutableStateOf(0) }
+    val selectedVolume = (crumbs.firstOrNull() as? Crumb.Volume)?.id
+    LaunchedEffect(selectedVolume) {
+        masterTab = if (selectedVolume != null) 1 else 0
+    }
+    val actionModifier = if (compactHeight) Modifier.height(32.dp) else Modifier
+    val actionPadding = if (compactHeight) {
+        PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+    } else {
+        PaddingValues(horizontal = 12.dp, vertical = 8.dp)
+    }
+
+    Column(Modifier.fillMaxSize()) {
+        Row(
+            modifier = Modifier.fillMaxWidth()
+                .windowInsetsPadding(WindowInsets.safeDrawing)
+                .padding(horizontal = 16.dp, vertical = if (compactHeight) 0.dp else 8.dp)
+                .then(if (compactHeight) Modifier.height(36.dp) else Modifier),
+            verticalAlignment = if (compactHeight) Alignment.Bottom else Alignment.CenterVertically,
+        ) {
+            Text(
+                catalogName.ifBlank { "Catalog" },
+                fontSize = if (compactHeight) 20.sp else 22.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+                    .then(if (compactHeight) Modifier.padding(bottom = 2.dp) else Modifier)
+                    .semantics { heading() },
+            )
+            TextButton(
+                onClick = onSearch,
+                modifier = actionModifier,
+                contentPadding = actionPadding,
+            ) { Text("Search") }
+            TextButton(
+                onClick = onClose,
+                modifier = actionModifier,
+                contentPadding = actionPadding,
+            ) { Text("Close") }
+            Box {
+                TextButton(
+                    onClick = { menuOpen = true },
+                    modifier = actionModifier.semantics {
+                        contentDescription = "More options"
+                    },
+                    contentPadding = actionPadding,
+                ) { Text("⋮") }
+                DropdownMenu(
+                    expanded = menuOpen,
+                    onDismissRequest = { menuOpen = false },
+                ) {
+                    DropdownMenuItem(
+                        text = { Text("Status") },
+                        onClick = {
+                            menuOpen = false
+                            statusOpen = true
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Settings") },
+                        onClick = {
+                            menuOpen = false
+                            onSettings()
+                        },
+                    )
+                }
+            }
+        }
+
+        if (!compactHeight) {
+            Text(
+                status,
+                fontSize = 12.sp,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
+                    .semantics { liveRegion = LiveRegionMode.Polite },
+            )
+        }
+        HorizontalDivider()
+
+        Row(Modifier.fillMaxSize()) {
+            Column(
+                modifier = Modifier.width(masterWidth)
+                    .fillMaxHeight()
+                    .background(MaterialTheme.colorScheme.surfaceContainerLow)
+                    .padding(8.dp),
+            ) {
+                PrimaryTabRow(selectedTabIndex = masterTab) {
+                    Tab(
+                        selected = masterTab == 0,
+                        onClick = { masterTab = 0 },
+                        text = { Text("Volumes") },
+                    )
+                    Tab(
+                        selected = masterTab == 1,
+                        onClick = { masterTab = 1 },
+                        text = { Text("Path") },
+                    )
+                }
+                HorizontalDivider()
+                if (masterTab == 0) {
+                    LazyColumn(
+                        Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        items(volumes, key = { "volume-${it.id}" }) { volume ->
+                            val selected = selectedVolume == volume.id
+                            Card(
+                                modifier = Modifier.fillMaxWidth().clickable {
+                                    masterTab = 1
+                                    onVolume(volume)
+                                },
+                                colors = CardDefaults.cardColors(
+                                    containerColor = if (selected) {
+                                        MaterialTheme.colorScheme.secondaryContainer
+                                    } else {
+                                        MaterialTheme.colorScheme.surface
+                                    },
+                                ),
+                            ) {
+                                Column(Modifier.padding(horizontal = 12.dp, vertical = 9.dp)) {
+                                    Text(volume.name, fontWeight = FontWeight.SemiBold)
+                                    volume.physicalPath?.let { Text(it, fontSize = 12.sp) }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    LazyColumn(
+                        Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        if (crumbs.isEmpty()) {
+                            item(key = "path-empty") {
+                                Text(
+                                    "Select a volume to view its path.",
+                                    modifier = Modifier.padding(12.dp),
+                                    fontSize = 13.sp,
+                                )
+                            }
+                        } else {
+                            itemsIndexed(
+                                crumbs,
+                                key = { index, crumb -> "path-$index-${crumb.title}" },
+                            ) { index, crumb ->
+                                val selected = index == crumbs.lastIndex
+                                Card(
+                                    modifier = Modifier.fillMaxWidth().clickable { onPath(index) },
+                                    colors = CardDefaults.cardColors(
+                                        containerColor = if (selected) {
+                                            MaterialTheme.colorScheme.secondaryContainer
+                                        } else {
+                                            MaterialTheme.colorScheme.surface
+                                        },
+                                    ),
+                                ) {
+                                    Text(
+                                        crumb.title,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            VerticalDivider()
+            Column(
+                modifier = Modifier.weight(1f).fillMaxHeight().padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                val crumb = crumbs.lastOrNull()
+                if (crumb == null) {
+                    Text(
+                        "Select a volume",
+                        fontSize = 22.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.semantics { heading() },
+                    )
+                    Text("Choose a volume on the left to browse its folders and files.")
+                } else {
+                    if (compactHeight) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            if (crumbs.size > 1) {
+                                TextButton(
+                                    onClick = onUp,
+                                    modifier = Modifier.semantics {
+                                        contentDescription = "Up"
+                                    },
+                                ) { Text("↑", fontSize = 20.sp) }
+                            }
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    crumb.title,
+                                    fontSize = 20.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.semantics { heading() },
+                                )
+                                Text(
+                                    "${entries.count { it.isFolder }} folders · " +
+                                            "${entries.count { !it.isFolder }} files",
+                                    fontSize = 11.sp,
+                                )
+                            }
+                        }
+                    } else {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            TextButton(onClick = onUp) {
+                                Text(if (crumbs.size > 1) "← Up" else "Volumes")
+                            }
+                            Spacer(Modifier.weight(1f))
+                            Text(
+                                "${entries.count { it.isFolder }} folders · " +
+                                        "${entries.count { !it.isFolder }} files",
+                                fontSize = 12.sp,
+                            )
+                        }
+                        Text(
+                            crumb.title,
+                            fontSize = 22.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.semantics { heading() },
+                        )
+                        if (crumbs.size > 1) {
+                            Text(
+                                crumbs.dropLast(1).joinToString(" / ") { it.title },
+                                fontSize = 12.sp,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                    if (entriesLoading) {
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    } else if (entries.isEmpty()) {
+                        Text("This folder is empty.")
+                    } else {
+                        LazyColumn(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            items(entries, key = { "${it.isFolder}:${it.id}" }) { entry ->
+                                Card(
+                                    modifier = Modifier.fillMaxWidth().clickable { onEntry(entry) },
+                                ) {
+                                    Column(Modifier.padding(12.dp)) {
+                                        Text(
+                                            (if (entry.isFolder) "📁  " else "📄  ") + entry.name,
+                                            fontWeight = FontWeight.SemiBold,
+                                        )
+                                        val meta = buildString {
+                                            if (entry.isFolder) {
+                                                append("folder")
+                                                entry.size?.let {
+                                                    append(" · ")
+                                                    append(formatSize(it))
+                                                }
+                                            } else {
+                                                entry.size?.let { append(formatSize(it)) }
+                                                entry.date?.takeIf { it.isNotBlank() }?.let {
+                                                    if (isNotEmpty()) append(" · ")
+                                                    append(it)
+                                                }
+                                            }
+                                        }
+                                        if (meta.isNotEmpty()) Text(meta, fontSize = 12.sp)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (statusOpen) {
+        AlertDialog(
+            onDismissRequest = { statusOpen = false },
+            title = { Text("Catalog status") },
+            text = { Text(status) },
+            confirmButton = {
+                TextButton(onClick = { statusOpen = false }) { Text("Close") }
+            },
+        )
+    }
 }
 
 @Composable
@@ -1083,6 +1405,26 @@ private fun App(
         }
     }
 
+    fun openVolume(volume: CatalogDb.Volume) {
+        val h = handle ?: return
+        val generation = openGeneration
+        scope.launch {
+            val rootId = try {
+                withContext(CatalogDb.dispatcher) {
+                    CatalogDb.rootPathId(h, volume.id)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                status = "Cannot open volume: ${e.message}"
+                return@launch
+            }
+            if (generation == openGeneration && handle == h) {
+                crumbs = listOf(Crumb.Volume(volume.id, rootId, volume.name))
+            }
+        }
+    }
+
     val pickCatalog = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri ->
@@ -1205,8 +1547,8 @@ private fun App(
     BackHandler(enabled = settingsOpen || crumbs.isNotEmpty() || searchOpen) {
         when {
             settingsOpen -> settingsOpen = false
-            crumbs.isNotEmpty() -> crumbs = crumbs.dropLast(1)
             searchOpen -> closeSearch()
+            crumbs.isNotEmpty() -> crumbs = crumbs.dropLast(1)
         }
     }
 
@@ -1219,7 +1561,15 @@ private fun App(
             modifier = Modifier.fillMaxSize(),
             color = MaterialTheme.colorScheme.background,
         ) {
-            if (settingsOpen) {
+            BoxWithConstraints(Modifier.fillMaxSize()) {
+                val tabletMode = maxWidth >= 600.dp
+                val compactHeight = maxHeight < 480.dp
+                val masterWidth = when {
+                    compactHeight -> 280.dp
+                    maxWidth < 720.dp -> 260.dp
+                    else -> 320.dp
+                }
+                if (settingsOpen) {
                 Column(
                     modifier = Modifier.fillMaxSize()
                         .windowInsetsPadding(WindowInsets.safeDrawing)
@@ -1265,7 +1615,38 @@ private fun App(
                         }
                     }
                 }
-            } else if (crumbs.isEmpty()) {
+            } else if (tabletMode && handle != null && !searchOpen) {
+                TabletCatalogLayout(
+                    catalogName = catalogName,
+                    status = status,
+                    volumes = volumes,
+                    crumbs = crumbs,
+                    entries = entries,
+                    entriesLoading = entriesLoading,
+                    masterWidth = masterWidth,
+                    compactHeight = compactHeight,
+                    onSearch = { searchOpen = true },
+                    onClose = {
+                        closeOpen()
+                        status = "Catalog closed."
+                    },
+                    onSettings = { settingsOpen = true },
+                    onVolume = { openVolume(it) },
+                    onPath = { index -> crumbs = crumbs.take(index + 1) },
+                    onUp = { crumbs = crumbs.dropLast(1) },
+                    onEntry = { entry ->
+                        if (entry.isFolder) {
+                            val volumeId = when (val crumb = crumbs.last()) {
+                                is Crumb.Volume -> crumb.id
+                                is Crumb.Folder -> crumb.volumeId
+                            }
+                            crumbs = crumbs + Crumb.Folder(volumeId, entry.id, entry.name)
+                        } else {
+                            fileInfo = entry
+                        }
+                    },
+                )
+            } else if (handle == null || searchOpen || crumbs.isEmpty()) {
                 if (handle == null) {
                     Column(
                         modifier = Modifier.fillMaxSize()
@@ -1559,23 +1940,7 @@ private fun App(
                             items(volumes) { v ->
                                 Card(
                                     modifier = Modifier.fillMaxWidth().clickable {
-                                        val h = handle ?: return@clickable
-                                        val generation = openGeneration
-                                        scope.launch {
-                                            val rootId = try {
-                                                withContext(CatalogDb.dispatcher) {
-                                                    CatalogDb.rootPathId(h, v.id)
-                                                }
-                                            } catch (e: CancellationException) {
-                                                throw e
-                                            } catch (e: Throwable) {
-                                                status = "Cannot open volume: ${e.message}"
-                                                return@launch
-                                            }
-                                            if (generation == openGeneration && handle == h) {
-                                                crumbs = listOf(Crumb.Volume(v.id, rootId, v.name))
-                                            }
-                                        }
+                                        openVolume(v)
                                     }
                                 ) {
                                     Column(Modifier.padding(12.dp)) {
@@ -1921,6 +2286,7 @@ private fun App(
                         TextButton(onClick = { fileInfo = null }) { Text("Close") }
                     },
                 )
+            }
             }
         }
     }
