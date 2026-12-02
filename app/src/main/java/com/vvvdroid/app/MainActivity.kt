@@ -101,6 +101,7 @@ class MainActivity : ComponentActivity() {
                 autoScanFolder = intent?.getStringExtra(EXTRA_SCAN_FOLDER),
                 autoScanCatalog = intent?.getStringExtra(EXTRA_SCAN_CATALOG),
                 autoScanName = intent?.getStringExtra(EXTRA_SCAN_NAME),
+                autoUpdateFolder = intent?.getStringExtra(EXTRA_UPDATE_FOLDER),
                 viewUri = pendingView?.uri,
                 viewEventId = pendingView?.id ?: -1L,
                 onViewConsumed = { id ->
@@ -135,6 +136,9 @@ class MainActivity : ComponentActivity() {
         const val EXTRA_SCAN_FOLDER = "vvv.scanFolder"
         const val EXTRA_SCAN_CATALOG = "vvv.scanCatalog"
         const val EXTRA_SCAN_NAME = "vvv.scanName"
+        // Debug-only update-volume exerciser: re-scans (with mutations) a
+        // volume created by vvv.scanFolder in a private copy of the catalog.
+        const val EXTRA_UPDATE_FOLDER = "vvv.updateFolder"
         const val MODE_AUTO = "auto"
         const val MODE_COPY = "copy"
         const val MODE_INPLACE = "inplace"
@@ -1058,6 +1062,7 @@ private fun App(
     autoScanFolder: String? = null,
     autoScanCatalog: String? = null,
     autoScanName: String? = null,
+    autoUpdateFolder: String? = null,
     viewUri: Uri? = null,
     viewEventId: Long = -1L,
     onViewConsumed: (Long) -> Unit = {},
@@ -1746,6 +1751,21 @@ private fun App(
         val name = autoScanName?.takeIf { it.isNotBlank() } ?: File(folder).name
         withContext(CatalogDb.dispatcher) {
             CatalogScanner.debugCatalogVolumeIntoCopy(activity, catalog, folder, name)
+        }
+    }
+
+    // Debug-only update-volume exerciser (0.8-dev round): scans a folder into
+    // a private copy, mutates it, re-scans it and verifies the diff. Release
+    // builds ignore the extras.
+    LaunchedEffect(autoUpdateFolder) {
+        val folder = autoUpdateFolder?.takeIf { it.isNotBlank() } ?: return@LaunchedEffect
+        val catalog = autoScanCatalog?.takeIf { it.isNotBlank() } ?: return@LaunchedEffect
+        val debuggable =
+            (activity.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
+        if (!debuggable) return@LaunchedEffect
+        val name = autoScanName?.takeIf { it.isNotBlank() } ?: File(folder).name
+        withContext(CatalogDb.dispatcher) {
+            CatalogScanner.debugUpdateVolumeIntoCopy(activity, catalog, folder, name)
         }
     }
 

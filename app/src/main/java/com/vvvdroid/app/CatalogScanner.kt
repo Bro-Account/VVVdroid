@@ -6,14 +6,16 @@ import android.util.Log
 import java.io.File
 import java.nio.file.Files
 import java.security.MessageDigest
+import java.time.Duration
 import java.time.Instant
+import java.time.LocalDateTime
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 
 /**
  * The cataloging engine (0.8-dev round): scans a folder tree into a new
- * volume of an existing catalog, with the desktop's CatalogVolume semantics
- * (see `local\VVVdroid-NOTES.md` §3.2):
+ * volume of an existing catalog, or re-scans an existing volume, with the
+ * desktop's semantics (see `local\VVVdroid-NOTES.md` §3.2):
  *
  * - the whole scan is one write transaction on the flipped (read-write)
  *   attachment, committed at the end;
@@ -25,7 +27,12 @@ import java.time.format.DateTimeFormatter
  *   30 chars), size and mtime; symlinks are stored with size 0 and never
  *   followed;
  * - the volume row records the folder path, the scan time and, on schema-25
- *   catalogs, a total/free space snapshot;
+ *   catalogs, a total/free space snapshot; an update refreshes the path,
+ *   the update date and the snapshot;
+ * - an update diffs against the stored rows (name-keyed): new entries are
+ *   added, size or mtime changes beyond 10 seconds update the row, missing
+ *   entries are deleted through the catalog's own
+ *   SP_DELETE_PHYSICAL_FILE/FOLDER procedures, descriptions stay put;
  * - index statistics are refreshed through SP_SET_STATISTICS_TABLE when
  *   the catalog has that procedure, and the header's read-only flag is
  *   restored afterwards whatever happened.
@@ -47,6 +54,16 @@ object CatalogScanner {
         val addedFiles: Int,
     )
 
+    data class UpdateResult(
+        val volumeId: Long,
+        val addedFolders: Int,
+        val addedFiles: Int,
+        val updatedFiles: Int,
+        val deletedFiles: Int,
+        val deletedFolders: Int,
+        val unchangedFiles: Int,
+    )
+
     /** Generators are non-transactional, so ids are taken in blocks: one
      *  GEN_ID round trip per [ID_BLOCK] rows instead of per row. */
     private const val ID_BLOCK = 256
@@ -55,11 +72,32 @@ object CatalogScanner {
      *  temporary-file suffix and is dropped. */
     private const val MAX_EXTENSION = 30
 
+    /** Desktop rule: a stored mtime counts as changed only when it differs
+     *  by more than this. */
+    private val MTIME_TOLERANCE = Duration.ofSeconds(10)
+
+    /** Tables whose statistics the desktop refreshes after cataloging
+     *  (usPhysical) and after updating (usAll). */
+    private val PHYSICAL_STATISTICS_TABLES =
+        listOf("VOLUMES", "PATHS", "FILES", "FILES_AUDIO_METADATA")
+    private val ALL_STATISTICS_TABLES =
+        PHYSICAL_STATISTICS_TABLES + listOf("VIRTUAL_PATHS", "VIRTUAL_FILES")
+
     private val timeFormat = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")
         .withZone(ZoneId.systemDefault())
+    private val storedFormat = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")
 
     private fun formatTime(millis: Long): String =
         timeFormat.format(Instant.ofEpochMilli(millis))
+
+    private fun diskTime(millis: Long): LocalDateTime =
+        Instant.ofEpochMilli(millis).atZone(ZoneId.systemDefault()).toLocalDateTime()
+
+    private fun parseStoredTime(text: String?): LocalDateTime? = try {
+        if (text.isNullOrBlank()) null else LocalDateTime.parse(text.take(19), storedFormat)
+    } catch (_: Throwable) {
+        null
+    }
 
     private fun extensionOf(file: File): String {
         val name = file.name
@@ -90,6 +128,90 @@ object CatalogScanner {
         }
     }
 
+    private class Counters {
+        var folders = 0
+        var files = 0
+        var updated = 0
+        var deletedFiles = 0
+        var deletedFolders = 0
+        var unchanged = 0
+    }
+
+    /** One stored row of a folder, used by the update diff (desktop:
+     *  ReadFolderFilesFromDB's name-keyed map). A folder row is identified
+     *  by its non-null PATH_FILE_ID. */
+    private class ExistingEntry(
+        val fileId: Long,
+        val isFolder: Boolean,
+        val pathId: Long?,
+        val storedSize: Long?,
+        val storedTime: LocalDateTime?,
+    ) {
+        var stillThere = false
+    }
+
+    /** Everything a walk needs; the update-mode statements are only present
+     *  when re-scanning. */
+    private class WalkContext(
+        val handle: Long,
+        val volumeId: Long,
+        val paths: IdSource,
+        val files: IdSource,
+        val subfolderStmt: Int,
+        val fileStmt: Int,
+        val folderRowStmt: Int,
+        val counters: Counters,
+        val isCancelled: () -> Boolean,
+        val onProgress: (String, Int, Int) -> Unit,
+        val updateFileStmt: Int? = null,
+        val deleteFileStmt: Int? = null,
+        val deleteFolderStmt: Int? = null,
+    ) {
+        val updateMode: Boolean get() = updateFileStmt != null
+    }
+
+    /**
+     * Attaches the catalog in read-write mode (the RO→RW flip), runs
+     * [block] inside one write transaction, commits, and restores the
+     * read-only flag — on success, on failure and on cancellation alike.
+     * Must run on [CatalogDb.dispatcher]; nothing else may be attached.
+     */
+    private inline fun <T> withWritableCatalog(
+        fbHome: String,
+        catalogPath: String,
+        block: (handle: Long) -> T,
+    ): T {
+        var result: T? = null
+        var failure: Throwable? = null
+        val handle = CatalogDb.openCatalog(catalogPath, fbHome, CatalogDb.ATTACH_READ_WRITE)
+        try {
+            CatalogDb.initializationError(handle)?.let { throw IllegalStateException(it) }
+            CatalogDb.beginWrite(handle)
+            try {
+                result = block(handle)
+                CatalogDb.commitWrite(handle)
+            } catch (e: Throwable) {
+                try { CatalogDb.rollbackWrite(handle) } catch (_: Throwable) { }
+                throw e
+            }
+        } catch (e: Throwable) {
+            failure = e
+        } finally {
+            try {
+                CatalogDb.closeCatalog(handle)
+            } catch (e: Throwable) {
+                if (failure == null) failure = e
+            }
+        }
+        try {
+            restoreReadOnly(fbHome, catalogPath)
+        } catch (e: Throwable) {
+            if (failure == null) failure = e
+        }
+        failure?.let { throw it }
+        return result!!
+    }
+
     /**
      * Scans [folderPath] into a new volume named [volumeName] of the catalog
      * at [catalogPath]. Throws on any failure (nothing is committed then);
@@ -107,157 +229,313 @@ object CatalogScanner {
         val root = File(folderPath)
         if (!root.isDirectory) throw IllegalArgumentException("not a folder: $folderPath")
 
-        var result: ScanResult? = null
-        var failure: Throwable? = null
-        val handle = CatalogDb.openCatalog(catalogPath, fbHome, CatalogDb.ATTACH_READ_WRITE)
-        try {
-            CatalogDb.initializationError(handle)?.let { throw IllegalStateException(it) }
-            CatalogDb.beginWrite(handle)
-            val counters = intArrayOf(0, 0) // folders, files
-            try {
-                val version = CatalogDb.dbVersion(handle).trim().toIntOrNull() ?: 0
-                val volumeId = IdSource(handle, "GEN_VOLUMES_ID").get()
-                insertVolumeRow(handle, version, volumeId, volumeName, folderPath)
+        return withWritableCatalog(fbHome, catalogPath) { handle ->
+            val version = CatalogDb.dbVersion(handle).trim().toIntOrNull() ?: 0
+            val volumeId = IdSource(handle, "GEN_VOLUMES_ID").get()
+            insertVolumeRow(handle, version, volumeId, volumeName, folderPath)
 
-                // the volume's synthetic root row: name = last component of
-                // the root path (empty for drive roots), no parent
-                val paths = IdSource(handle, "GEN_PATHS_ID")
-                val files = IdSource(handle, "GEN_FILES_ID")
-                val rootId = paths.get()
-                CatalogDb.executeUpdate(
-                    handle,
-                    "INSERT INTO PATHS (PATH_ID, VOLUME_ID, PATH_NAME, FATHER_ID) " +
-                            "VALUES (?, ?, ?, NULL)",
-                    arrayOf(rootId.toString(), volumeId.toString(), root.name),
-                    "iis",
-                )
+            // the volume's synthetic root row: name = last component of
+            // the root path (empty for drive roots), no parent
+            val paths = IdSource(handle, "GEN_PATHS_ID")
+            val files = IdSource(handle, "GEN_FILES_ID")
+            val rootId = paths.get()
+            CatalogDb.executeUpdate(
+                handle,
+                "INSERT INTO PATHS (PATH_ID, VOLUME_ID, PATH_NAME, FATHER_ID) " +
+                        "VALUES (?, ?, ?, NULL)",
+                arrayOf(rootId.toString(), volumeId.toString(), root.name),
+                "iis",
+            )
 
-                // row statements prepared once, re-executed per entry
-                val subfolderStmt = CatalogDb.prepareUpdate(
+            val ctx = WalkContext(
+                handle = handle,
+                volumeId = volumeId,
+                paths = paths,
+                files = files,
+                subfolderStmt = CatalogDb.prepareUpdate(
                     handle,
                     "INSERT INTO PATHS (PATH_ID, VOLUME_ID, PATH_NAME, FATHER_ID) " +
                             "VALUES (?, ?, ?, ?)",
                     "iisi",
-                )
-                val fileStmt = CatalogDb.prepareUpdate(
+                ),
+                fileStmt = CatalogDb.prepareUpdate(
                     handle,
                     "INSERT INTO FILES (FILE_ID, FILE_DATETIME, FILE_NAME, FILE_EXT, " +
                             "FILE_SIZE, PATH_FILE_ID, PATH_ID) " +
                             "VALUES (?, ?, ?, ?, ?, NULL, ?)",
                     "itssii",
-                )
-                val folderRowStmt = CatalogDb.prepareUpdate(
+                ),
+                folderRowStmt = CatalogDb.prepareUpdate(
                     handle,
                     "INSERT INTO FILES (FILE_ID, FILE_DATETIME, FILE_NAME, FILE_EXT, " +
                             "FILE_SIZE, PATH_FILE_ID, PATH_ID) " +
                             "VALUES (?, ?, ?, ?, ?, ?, ?)",
                     "itssiii",
-                )
-                walk(
-                    handle, root, volumeId, rootId, paths, files,
-                    subfolderStmt, fileStmt, folderRowStmt,
-                    counters, isCancelled, onProgress,
-                )
-                refreshStatistics(handle)
-                CatalogDb.commitWrite(handle)
-                result = ScanResult(volumeId, volumeName, counters[0], counters[1])
-            } catch (e: Throwable) {
-                try { CatalogDb.rollbackWrite(handle) } catch (_: Throwable) { }
-                throw e
-            }
-        } catch (e: Throwable) {
-            failure = e
-        } finally {
-            try {
-                CatalogDb.closeCatalog(handle)
-            } catch (e: Throwable) {
-                if (failure == null) failure = e
-            }
+                ),
+                counters = Counters(),
+                isCancelled = isCancelled,
+                onProgress = onProgress,
+            )
+            walk(ctx, root, rootId, updateMode = false)
+            refreshStatistics(handle, PHYSICAL_STATISTICS_TABLES)
+            ScanResult(volumeId, volumeName, ctx.counters.folders, ctx.counters.files)
         }
-
-        // the catalog must return to the read-only storage format whatever
-        // happened — committed, rolled back or crashed
-        try {
-            restoreReadOnly(fbHome, catalogPath)
-        } catch (e: Throwable) {
-            if (failure == null) failure = e
-        }
-        failure?.let { throw it }
-        return result!!
     }
 
-    private fun walk(
-        handle: Long,
-        folder: File,
+    /**
+     * Re-scans the volume [volumeId] at its current folder [folderPath]
+     * (desktop semantics: name-keyed diff with size/mtime(±10s) updates,
+     * deletes via the catalog's own procedures, descriptions untouched).
+     * The volume's stored path, update date and space snapshot are
+     * refreshed. Throws when the volume or the catalog's delete procedures
+     * are missing; nothing is committed then.
+     */
+    fun updateVolume(
+        fbHome: String,
+        catalogPath: String,
         volumeId: Long,
-        folderId: Long,
-        paths: IdSource,
-        files: IdSource,
-        subfolderStmt: Int,
-        fileStmt: Int,
-        folderRowStmt: Int,
-        counters: IntArray,
-        isCancelled: () -> Boolean,
-        onProgress: (String, Int, Int) -> Unit,
-    ) {
-        if (isCancelled()) throw ScanCancelledException()
-        onProgress(folder.path, counters[0], counters[1])
+        folderPath: String,
+        isCancelled: () -> Boolean = { false },
+        onProgress: (folder: String, folders: Int, files: Int) -> Unit = { _, _, _ -> },
+    ): UpdateResult {
+        val root = File(folderPath)
+        if (!root.isDirectory) throw IllegalArgumentException("not a folder: $folderPath")
 
-        // single pass, mirroring the desktop's wxDIR_FILES-then-wxDIR_DIRS
-        // order: files (and symlinked folders, stored as files) first, then
-        // the real subfolders are walked depth-first
-        val children = folder.listFiles() ?: return // unreadable = empty
-        val subfolders = ArrayList<File>(8)
-        for (child in children) {
-            if (isCancelled()) throw ScanCancelledException()
-            val isLink = Files.isSymbolicLink(child.toPath())
-            if (!isLink && child.isDirectory) {
-                subfolders.add(child)
-                continue
-            }
-            counters[1]++
-            CatalogDb.executePrepared(
-                handle, fileStmt,
-                arrayOf(
-                    files.get().toString(),
-                    formatTime(child.lastModified()),
-                    child.name,
-                    extensionOf(child),
-                    (if (isLink) 0L else child.length()).toString(),
-                    folderId.toString(),
+        return withWritableCatalog(fbHome, catalogPath) { handle ->
+            val rootId = CatalogDb.queryHandle(
+                handle,
+                "SELECT CAST(PATH_ID AS VARCHAR(20)) FROM PATHS " +
+                        "WHERE VOLUME_ID = $volumeId AND FATHER_ID IS NULL"
+            ).firstOrNull()?.getOrNull(0)?.toLongOrNull()
+                ?: throw IllegalArgumentException(
+                    "volume $volumeId has no root folder in this catalog"
+                )
+            requireDeleteProcedures(handle)
+
+            val version = CatalogDb.dbVersion(handle).trim().toIntOrNull() ?: 0
+            val ctx = WalkContext(
+                handle = handle,
+                volumeId = volumeId,
+                paths = IdSource(handle, "GEN_PATHS_ID"),
+                files = IdSource(handle, "GEN_FILES_ID"),
+                subfolderStmt = CatalogDb.prepareUpdate(
+                    handle,
+                    "INSERT INTO PATHS (PATH_ID, VOLUME_ID, PATH_NAME, FATHER_ID) " +
+                            "VALUES (?, ?, ?, ?)",
+                    "iisi",
+                ),
+                fileStmt = CatalogDb.prepareUpdate(
+                    handle,
+                    "INSERT INTO FILES (FILE_ID, FILE_DATETIME, FILE_NAME, FILE_EXT, " +
+                            "FILE_SIZE, PATH_FILE_ID, PATH_ID) " +
+                            "VALUES (?, ?, ?, ?, ?, NULL, ?)",
+                    "itssii",
+                ),
+                folderRowStmt = CatalogDb.prepareUpdate(
+                    handle,
+                    "INSERT INTO FILES (FILE_ID, FILE_DATETIME, FILE_NAME, FILE_EXT, " +
+                            "FILE_SIZE, PATH_FILE_ID, PATH_ID) " +
+                            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    "itssiii",
+                ),
+                counters = Counters(),
+                isCancelled = isCancelled,
+                onProgress = onProgress,
+                updateFileStmt = CatalogDb.prepareUpdate(
+                    handle,
+                    "UPDATE FILES SET FILE_DATETIME = ?, FILE_SIZE = ? WHERE FILE_ID = ?",
+                    "tii",
+                ),
+                deleteFileStmt = CatalogDb.prepareUpdate(
+                    handle,
+                    "EXECUTE PROCEDURE SP_DELETE_PHYSICAL_FILE(?)",
+                    "i",
+                ),
+                deleteFolderStmt = CatalogDb.prepareUpdate(
+                    handle,
+                    "EXECUTE PROCEDURE SP_DELETE_PHYSICAL_FOLDER(?)",
+                    "i",
                 ),
             )
+            walk(ctx, root, rootId, updateMode = true)
+
+            // usAll per the desktop's UpdateVolume; missing (virtual) tables
+            // are filtered inside
+            refreshStatistics(handle, ALL_STATISTICS_TABLES)
+            updateVolumeRow(handle, version, volumeId, folderPath)
+            with(ctx.counters) {
+                UpdateResult(
+                    volumeId, folders, files, updated,
+                    deletedFiles, deletedFolders, unchanged,
+                )
+            }
+        }
+    }
+
+    /**
+     * Depth-first walk, shared by cataloging and updating: every disk entry
+     * is a file row (or a symlink, stored size 0 and never followed) unless
+     * it is a real directory; subfolders are walked after the files,
+     * mirroring the desktop's wxDIR_FILES-then-wxDIR_DIRS order. In update
+     * mode the folder's stored rows are loaded into a name-keyed map first,
+     * seen entries are marked, changed rows are updated and missing ones
+     * deleted at the end of the folder.
+     */
+    private fun walk(ctx: WalkContext, folder: File, folderId: Long, updateMode: Boolean) {
+        if (ctx.isCancelled()) throw ScanCancelledException()
+        ctx.onProgress(folder.path, ctx.counters.folders, ctx.counters.files)
+
+        val existing =
+            if (updateMode) loadFolderMap(ctx.handle, folderId) else null
+        val children = folder.listFiles() ?: return // unreadable = empty
+
+        // name of a stored row that turned into a real directory on disk
+        // (a file replaced by a folder): mark seen, then give the folder a
+        // fresh path row without its own FILES row (desktop parity)
+        data class Subfolder(val dir: File, val entry: ExistingEntry?)
+
+        val subfolders = ArrayList<Subfolder>(8)
+        for (child in children) {
+            if (ctx.isCancelled()) throw ScanCancelledException()
+            val isLink = Files.isSymbolicLink(child.toPath())
+            if (!isLink && child.isDirectory) {
+                subfolders.add(Subfolder(child, existing?.get(child.name)))
+                continue
+            }
+            val entry = existing?.get(child.name)
+            if (entry == null) {
+                ctx.counters.files++
+                insertFileRow(ctx, child, folderId)
+            } else {
+                // whatever kind of row is stored under this name, the disk
+                // now holds a file here: diff it (desktop parity)
+                entry.stillThere = true
+                val newSize = if (isLink) 0L else child.length()
+                val fresh = diskTime(child.lastModified())
+                val changed = (entry.storedSize != null && entry.storedSize != newSize) ||
+                        (entry.storedTime != null &&
+                                Duration.between(entry.storedTime, fresh).abs() > MTIME_TOLERANCE)
+                if (changed) {
+                    CatalogDb.executePrepared(
+                        ctx.handle, ctx.updateFileStmt!!,
+                        arrayOf(
+                            formatTime(child.lastModified()),
+                            newSize.toString(),
+                            entry.fileId.toString(),
+                        ),
+                    )
+                    ctx.counters.updated++
+                } else {
+                    ctx.counters.unchanged++
+                }
+            }
         }
 
         for (sub in subfolders) {
-            if (isCancelled()) throw ScanCancelledException()
-            val subId = paths.get()
-            counters[0]++
-            // the subfolder's PATHS row ...
-            CatalogDb.executePrepared(
-                handle, subfolderStmt,
-                arrayOf(subId.toString(), volumeId.toString(), sub.name, folderId.toString()),
-            )
-            // ... and its own FILES row: no extension, size 0, the folder's
-            // mtime, hanging under the parent's path id, pointing at its own
-            CatalogDb.executePrepared(
-                handle, folderRowStmt,
-                arrayOf(
-                    files.get().toString(),
-                    formatTime(sub.lastModified()),
-                    sub.name,
-                    "",
-                    "0",
-                    subId.toString(),
-                    folderId.toString(),
-                ),
-            )
-            walk(
-                handle, sub, volumeId, subId, paths, files,
-                subfolderStmt, fileStmt, folderRowStmt,
-                counters, isCancelled, onProgress,
+            if (ctx.isCancelled()) throw ScanCancelledException()
+            val entry = sub.entry
+            if (entry == null) {
+                // brand-new folder: PATHS row + its own FILES row, then its
+                // children are cataloged (nothing stored to diff against)
+                val subId = ctx.paths.get()
+                ctx.counters.folders++
+                CatalogDb.executePrepared(
+                    ctx.handle, ctx.subfolderStmt,
+                    arrayOf(
+                        subId.toString(), ctx.volumeId.toString(),
+                        sub.dir.name, folderId.toString(),
+                    ),
+                )
+                CatalogDb.executePrepared(
+                    ctx.handle, ctx.folderRowStmt,
+                    arrayOf(
+                        ctx.files.get().toString(),
+                        formatTime(sub.dir.lastModified()),
+                        sub.dir.name,
+                        "",
+                        "0",
+                        subId.toString(),
+                        folderId.toString(),
+                    ),
+                )
+                walk(ctx, sub.dir, subId, updateMode = false)
+            } else if (entry.isFolder) {
+                // existing folder: re-scan its children against the stored
+                // rows of its own path id
+                entry.stillThere = true
+                walk(ctx, sub.dir, entry.pathId!!, updateMode = true)
+            } else {
+                // a stored file row where the disk now has a real folder
+                val subId = ctx.paths.get()
+                entry.stillThere = true
+                CatalogDb.executePrepared(
+                    ctx.handle, ctx.subfolderStmt,
+                    arrayOf(
+                        subId.toString(), ctx.volumeId.toString(),
+                        sub.dir.name, folderId.toString(),
+                    ),
+                )
+                walk(ctx, sub.dir, subId, updateMode = false)
+            }
+        }
+
+        // everything stored under this folder that the disk no longer has
+        if (existing != null) {
+            for (entry in existing.values) {
+                if (entry.stillThere) continue
+                if (entry.isFolder) {
+                    CatalogDb.executePrepared(
+                        ctx.handle, ctx.deleteFolderStmt!!,
+                        arrayOf(entry.pathId.toString()),
+                    )
+                    ctx.counters.deletedFolders++
+                } else {
+                    CatalogDb.executePrepared(
+                        ctx.handle, ctx.deleteFileStmt!!,
+                        arrayOf(entry.fileId.toString()),
+                    )
+                    ctx.counters.deletedFiles++
+                }
+            }
+        }
+    }
+
+    private fun insertFileRow(ctx: WalkContext, child: File, folderId: Long) {
+        val isLink = Files.isSymbolicLink(child.toPath())
+        CatalogDb.executePrepared(
+            ctx.handle, ctx.fileStmt,
+            arrayOf(
+                ctx.files.get().toString(),
+                formatTime(child.lastModified()),
+                child.name,
+                extensionOf(child),
+                (if (isLink) 0L else child.length()).toString(),
+                folderId.toString(),
+            ),
+        )
+    }
+
+    /** All rows stored under one folder, keyed by name (desktop:
+     *  ReadFolderFilesFromDB). Folder rows carry their own PATHS id. */
+    private fun loadFolderMap(handle: Long, folderId: Long): MutableMap<String, ExistingEntry> {
+        val rows = CatalogDb.queryHandle(
+            handle,
+            "SELECT CAST(FILE_ID AS VARCHAR(20)), CAST(FILE_NAME AS VARCHAR(1000)), " +
+                    "CAST(FILE_DATETIME AS VARCHAR(32)), CAST(FILE_SIZE AS VARCHAR(20)), " +
+                    "CAST(PATH_FILE_ID AS VARCHAR(20)) FROM FILES WHERE PATH_ID = $folderId"
+        )
+        val map = HashMap<String, ExistingEntry>(rows.size * 2)
+        for (row in rows) {
+            val pathId = row[4]?.toLongOrNull()
+            map[row[1].orEmpty()] = ExistingEntry(
+                fileId = row[0]!!.toLong(),
+                isFolder = pathId != null,
+                pathId = pathId,
+                storedSize = row[3]?.toLongOrNull(),
+                storedTime = parseStoredTime(row[2]),
             )
         }
+        return map
     }
 
     private fun insertVolumeRow(
@@ -269,29 +547,16 @@ object CatalogScanner {
     ) {
         // schema 25 added TOTAL_SPACE/FREE_SPACE; older catalogs lack the
         // columns, so the snapshot is only written for them
-        var total: Long? = null
-        var free: Long? = null
-        if (version >= 25) {
-            try {
-                val stat = StatFs(physicalPath)
-                val t = stat.totalBytes
-                val f = stat.availableBytes
-                if (t > 0 && f >= 0) {
-                    total = t
-                    free = f
-                }
-            } catch (_: Throwable) {
-            }
-        }
+        val snapshot = spaceSnapshot(version, physicalPath)
         val now = formatTime(System.currentTimeMillis())
-        if (total != null && free != null) {
+        if (snapshot != null) {
             CatalogDb.executeUpdate(
                 handle,
                 "INSERT INTO VOLUMES (VOLUME_ID, VOLUME_NAME, PHYSICAL_PATH, " +
                         "CATALOG_DATE, TOTAL_SPACE, FREE_SPACE) VALUES (?, ?, ?, ?, ?, ?)",
                 arrayOf(
                     volumeId.toString(), name, physicalPath, now,
-                    total.toString(), free.toString(),
+                    snapshot.first.toString(), snapshot.second.toString(),
                 ),
                 "isstii",
             )
@@ -306,17 +571,88 @@ object CatalogScanner {
         }
     }
 
+    /** Refreshes the stored path, the update date and (schema 25) the space
+     *  snapshot of a re-scanned volume; the name and descriptions stay. */
+    private fun updateVolumeRow(
+        handle: Long,
+        version: Int,
+        volumeId: Long,
+        physicalPath: String,
+    ) {
+        val snapshot = spaceSnapshot(version, physicalPath)
+        val now = formatTime(System.currentTimeMillis())
+        if (snapshot != null) {
+            CatalogDb.executeUpdate(
+                handle,
+                "UPDATE VOLUMES SET PHYSICAL_PATH = ?, LAST_UPDATE_DATE = ?, " +
+                        "TOTAL_SPACE = ?, FREE_SPACE = ? WHERE VOLUME_ID = ?",
+                arrayOf(
+                    physicalPath, now,
+                    snapshot.first.toString(), snapshot.second.toString(),
+                    volumeId.toString(),
+                ),
+                "stiii",
+            )
+        } else {
+            CatalogDb.executeUpdate(
+                handle,
+                "UPDATE VOLUMES SET PHYSICAL_PATH = ?, LAST_UPDATE_DATE = ? " +
+                        "WHERE VOLUME_ID = ?",
+                arrayOf(physicalPath, now, volumeId.toString()),
+                "sti",
+            )
+        }
+    }
+
+    private fun spaceSnapshot(version: Int, path: String): Pair<Long, Long>? {
+        if (version < 25) return null
+        return try {
+            val stat = StatFs(path)
+            val total = stat.totalBytes
+            val free = stat.availableBytes
+            if (total > 0 && free >= 0) total to free else null
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    /** Folder/file deletion goes through the catalog's own procedures
+     *  (they clean up the subtree); a catalog that predates them cannot be
+     *  updated safely — the desktop never faces this because it upgrades
+     *  schemas on open. */
+    private fun requireDeleteProcedures(handle: Long) {
+        val found = CatalogDb.queryHandle(
+            handle,
+            "SELECT RDB\$PROCEDURE_NAME FROM RDB\$PROCEDURES WHERE " +
+                    "RDB\$PROCEDURE_NAME IN ('SP_DELETE_PHYSICAL_FILE', " +
+                    "'SP_DELETE_PHYSICAL_FOLDER')"
+        ).map { it.first().orEmpty().trim() }.toSet()
+        if ("SP_DELETE_PHYSICAL_FILE" !in found || "SP_DELETE_PHYSICAL_FOLDER" !in found) {
+            throw IllegalStateException(
+                "this catalog predates the folder/file delete procedures; " +
+                        "open and re-save it once on the desktop first"
+            )
+        }
+    }
+
     /** Desktop parity: recompute index statistics after a mass change
-     *  (CFirebirdDB::UpdateStatistics, usPhysical). Very old catalogs may
-     *  predate the procedure; the scan is fine without it. */
-    private fun refreshStatistics(handle: Long) {
+     *  (CFirebirdDB::UpdateStatistics). Tables that a catalog does not have
+     *  (e.g. the virtual ones in old schemas) are skipped; so is the whole
+     *  step when the procedure itself is missing. */
+    private fun refreshStatistics(handle: Long, tables: List<String>) {
         val hasSp = CatalogDb.queryHandle(
             handle,
             "SELECT CAST(COUNT(*) AS VARCHAR(20)) FROM RDB\$PROCEDURES " +
                     "WHERE RDB\$PROCEDURE_NAME = 'SP_SET_STATISTICS_TABLE'"
         ).first()[0]!!.toLong() > 0
         if (!hasSp) return
-        for (table in listOf("VOLUMES", "PATHS", "FILES", "FILES_AUDIO_METADATA")) {
+        val present = CatalogDb.queryHandle(
+            handle,
+            "SELECT RDB\$RELATION_NAME FROM RDB\$RELATIONS WHERE " +
+                    "RDB\$RELATION_NAME IN (${tables.joinToString(", ") { "'$it'" }})"
+        ).map { it.first().orEmpty().trim() }.toSet()
+        for (table in tables) {
+            if (table !in present) continue
             CatalogDb.executeUpdate(
                 handle,
                 "EXECUTE PROCEDURE SP_SET_STATISTICS_TABLE(?)",
@@ -336,7 +672,7 @@ object CatalogScanner {
     }
 
     // ------------------------------------------------------------------
-    // Debug-only exerciser, driven by MainActivity's vvv.scanFolder extra.
+    // Debug-only exercisers, driven by MainActivity's vvv.* launch extras.
     // ------------------------------------------------------------------
 
     /**
@@ -377,56 +713,7 @@ object CatalogScanner {
             failure = e
         }
 
-        // read-back through the normal viewing path
-        var volumeRow = listOf("<missing>", "", "", "")
-        var pathCount = -1L
-        var fileRowCount = -1L
-        var plainFileCount = -1L
-        var rootNames = listOf("<missing>")
-        var roRestored = false
-        var readFailure: Throwable? = null
-        val handle = try {
-            CatalogDb.openCatalog(copy.absolutePath, fbHome, CatalogDb.ATTACH_PLAIN)
-        } catch (e: Throwable) {
-            readFailure = e
-            0L
-        }
-        if (handle != 0L) {
-            try {
-                CatalogDb.initializationError(handle)?.let { throw IllegalStateException(it) }
-                val id = result?.volumeId ?: -1L
-                volumeRow = CatalogDb.queryHandle(
-                    handle,
-                    "SELECT CAST(VOLUME_ID AS VARCHAR(20)), VOLUME_NAME, PHYSICAL_PATH, " +
-                            "CAST(CATALOG_DATE AS VARCHAR(32)) FROM VOLUMES WHERE VOLUME_ID = $id"
-                ).firstOrNull()?.map { it.orEmpty() } ?: volumeRow
-                pathCount = CatalogDb.queryHandle(
-                    handle,
-                    "SELECT CAST(COUNT(*) AS VARCHAR(20)) FROM PATHS WHERE VOLUME_ID = $id"
-                ).first()[0]!!.toLong()
-                fileRowCount = CatalogDb.queryHandle(
-                    handle,
-                    "SELECT CAST(COUNT(*) AS VARCHAR(20)) FROM FILES WHERE PATH_ID IN " +
-                            "(SELECT PATH_ID FROM PATHS WHERE VOLUME_ID = $id)"
-                ).first()[0]!!.toLong()
-                plainFileCount = CatalogDb.queryHandle(
-                    handle,
-                    "SELECT CAST(COUNT(*) AS VARCHAR(20)) FROM FILES WHERE PATH_FILE_ID IS NULL " +
-                            "AND PATH_ID IN (SELECT PATH_ID FROM PATHS WHERE VOLUME_ID = $id)"
-                ).first()[0]!!.toLong()
-                rootNames = CatalogDb.queryHandle(
-                    handle,
-                    "SELECT CAST(PATH_NAME AS VARCHAR(1000)) FROM PATHS WHERE VOLUME_ID = $id " +
-                            "AND FATHER_ID IS NULL"
-                ).map { it.first().orEmpty() }
-                roRestored = CatalogDb.dbReadOnly(handle)
-            } catch (e: Throwable) {
-                readFailure = e
-            } finally {
-                try { CatalogDb.closeCatalog(handle) } catch (_: Throwable) { }
-            }
-        }
-
+        val read = readBackVolume(fbHome, copy.absolutePath, result?.volumeId ?: -1L)
         copy.delete()
         val md5After = md5Of(source)
 
@@ -437,14 +724,181 @@ object CatalogScanner {
             Log.i(
                 "VVVdroid",
                 "scan test ok: volume=$volumeName id=${r.volumeId} addedFolders=${r.addedFolders} " +
-                        "addedFiles=${r.addedFiles} | read-back paths=$pathCount fileRows=$fileRowCount " +
-                        "plainFiles=$plainFileCount root='$rootNames' roRestored=$roRestored " +
-                        "catalogDate=${volumeRow[3]}"
+                        "addedFiles=${r.addedFiles} | read-back paths=${read.pathCount} " +
+                        "fileRows=${read.fileRowCount} plainFiles=${read.plainFileCount} " +
+                        "root='${read.rootNames.joinToString()}' roRestored=${read.readOnly} " +
+                        "catalogDate=${read.catalogDate}"
             )
         }
-        if (readFailure != null) {
-            Log.e("VVVdroid", "scan test read-back FAILED: ${readFailure.message}", readFailure)
+        logSourceUntouched(md5Before, md5After)
+    }
+
+    /**
+     * Scans [folderPath] into a private copy (like the scan test), then
+     * MUTATES the fixture like a user would (one file grows, one file and
+     * one folder disappear, one new folder and one new file appear), runs
+     * [updateVolume] and verifies the diff counts and the read-back —
+     * including that no orphaned rows remain. The fixture is left
+     * mutated; test scripts recreate it before every run. Must run on
+     * [CatalogDb.dispatcher].
+     */
+    fun debugUpdateVolumeIntoCopy(
+        activity: Activity,
+        sourceCatalogPath: String,
+        folderPath: String,
+        volumeName: String,
+    ) {
+        val source = File(sourceCatalogPath)
+        if (!source.isFile) {
+            Log.e("VVVdroid", "update test: source not found: $sourceCatalogPath")
+            return
         }
+        val fbHome = try {
+            ensureFirebirdHome(activity)
+        } catch (e: Throwable) {
+            Log.e("VVVdroid", "update test: ${e.message}")
+            return
+        }
+        val root = File(folderPath)
+        val md5Before = md5Of(source)
+        val copy = File(activity.filesDir, "update-test.vvv")
+        if (copy.exists()) copy.delete()
+        source.copyTo(copy)
+
+        var volumeId = -1L
+        var failure: Throwable? = null
+        try {
+            val scanned = catalogVolume(fbHome, copy.absolutePath, folderPath, volumeName)
+            volumeId = scanned.volumeId
+
+            // mutate the fixture: b.txt grows, c.txt and sub2 disappear,
+            // d.txt and sub3/x.txt appear; a.txt and a.tar.gz stay put
+            File(root, "sub1/b.txt").appendText("changed\n")
+            File(root, "sub1/sub2/c.txt").delete()
+            File(root, "sub1/sub2").delete()
+            File(root, "d.txt").writeText("new\n")
+            File(root, "sub3").mkdirs()
+            File(root, "sub3/x.txt").writeText("deep\n")
+
+            val updated = updateVolume(fbHome, copy.absolutePath, volumeId, folderPath)
+            Log.i(
+                "VVVdroid",
+                "update test counts: addedFolders=${updated.addedFolders} " +
+                        "addedFiles=${updated.addedFiles} updated=${updated.updatedFiles} " +
+                        "deletedFiles=${updated.deletedFiles} " +
+                        "deletedFolders=${updated.deletedFolders} " +
+                        "unchanged=${updated.unchangedFiles} " +
+                        "(expected 1/2/1/0/1/2: a file inside a deleted folder dies " +
+                        "with the folder, not as its own count — desktop parity)"
+            )
+        } catch (e: Throwable) {
+            failure = e
+        }
+
+        // read-back through the normal viewing path
+        val read = readBackVolume(fbHome, copy.absolutePath, volumeId)
+        val orphanRows = try {
+            CatalogDb.openCatalog(copy.absolutePath, fbHome, CatalogDb.ATTACH_PLAIN).let { h ->
+                try {
+                    CatalogDb.queryHandle(
+                        h,
+                        "SELECT CAST(COUNT(*) AS VARCHAR(20)) FROM FILES F WHERE NOT EXISTS " +
+                                "(SELECT 1 FROM PATHS P WHERE P.PATH_ID = F.PATH_ID)"
+                    ).first()[0]!!.toLong()
+                } finally {
+                    CatalogDb.closeCatalog(h)
+                }
+            }
+        } catch (_: Throwable) {
+            -1L
+        }
+
+        copy.delete()
+        val md5After = md5Of(source)
+
+        if (failure != null) {
+            Log.e("VVVdroid", "update test FAILED: ${failure.message}", failure)
+        } else {
+            Log.i(
+                "VVVdroid",
+                "update test read-back: paths=${read.pathCount} fileRows=${read.fileRowCount} " +
+                        "plainFiles=${read.plainFileCount} root='${read.rootNames.joinToString()}' " +
+                        "roRestored=${read.readOnly} lastUpdate=${read.lastUpdateDate} " +
+                        "orphanRows=$orphanRows (expected 0)"
+            )
+        }
+        logSourceUntouched(md5Before, md5After)
+    }
+
+    private class ReadBack(
+        val pathCount: Long,
+        val fileRowCount: Long,
+        val plainFileCount: Long,
+        val rootNames: List<String>,
+        val catalogDate: String,
+        val lastUpdateDate: String,
+        val readOnly: Boolean,
+    )
+
+    private fun readBackVolume(fbHome: String, catalogPath: String, volumeId: Long): ReadBack {
+        var value = ReadBack(-1, -1, -1, listOf("<missing>"), "", "", false)
+        var failure: Throwable? = null
+        val handle = try {
+            CatalogDb.openCatalog(catalogPath, fbHome, CatalogDb.ATTACH_PLAIN)
+        } catch (e: Throwable) {
+            failure = e
+            0L
+        }
+        if (handle != 0L) {
+            try {
+                CatalogDb.initializationError(handle)?.let { throw IllegalStateException(it) }
+                value = ReadBack(
+                    pathCount = CatalogDb.queryHandle(
+                        handle,
+                        "SELECT CAST(COUNT(*) AS VARCHAR(20)) FROM PATHS " +
+                                "WHERE VOLUME_ID = $volumeId"
+                    ).first()[0]!!.toLong(),
+                    fileRowCount = CatalogDb.queryHandle(
+                        handle,
+                        "SELECT CAST(COUNT(*) AS VARCHAR(20)) FROM FILES WHERE PATH_ID IN " +
+                                "(SELECT PATH_ID FROM PATHS WHERE VOLUME_ID = $volumeId)"
+                    ).first()[0]!!.toLong(),
+                    plainFileCount = CatalogDb.queryHandle(
+                        handle,
+                        "SELECT CAST(COUNT(*) AS VARCHAR(20)) FROM FILES " +
+                                "WHERE PATH_FILE_ID IS NULL AND PATH_ID IN " +
+                                "(SELECT PATH_ID FROM PATHS WHERE VOLUME_ID = $volumeId)"
+                    ).first()[0]!!.toLong(),
+                    rootNames = CatalogDb.queryHandle(
+                        handle,
+                        "SELECT CAST(PATH_NAME AS VARCHAR(1000)) FROM PATHS " +
+                                "WHERE VOLUME_ID = $volumeId AND FATHER_ID IS NULL"
+                    ).map { it.first().orEmpty() },
+                    catalogDate = CatalogDb.queryHandle(
+                        handle,
+                        "SELECT CAST(CATALOG_DATE AS VARCHAR(32)) FROM VOLUMES " +
+                                "WHERE VOLUME_ID = $volumeId"
+                    ).firstOrNull()?.first().orEmpty(),
+                    lastUpdateDate = CatalogDb.queryHandle(
+                        handle,
+                        "SELECT CAST(LAST_UPDATE_DATE AS VARCHAR(32)) FROM VOLUMES " +
+                                "WHERE VOLUME_ID = $volumeId"
+                    ).firstOrNull()?.first().orEmpty(),
+                    readOnly = CatalogDb.dbReadOnly(handle),
+                )
+            } catch (e: Throwable) {
+                failure = e
+            } finally {
+                try { CatalogDb.closeCatalog(handle) } catch (_: Throwable) { }
+            }
+        }
+        if (failure != null) {
+            Log.e("VVVdroid", "read-back FAILED: ${failure.message}", failure)
+        }
+        return value
+    }
+
+    private fun logSourceUntouched(md5Before: String, md5After: String) {
         Log.i(
             "VVVdroid",
             "scan test source untouched: md5 before=$md5Before after=$md5After unchanged=${
