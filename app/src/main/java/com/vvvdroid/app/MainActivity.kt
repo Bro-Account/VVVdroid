@@ -24,6 +24,7 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -391,7 +392,11 @@ private fun AudioMetadataRows(metadata: CatalogDb.AudioMetadata?) {
 
 /** Persistent, non-blocking explanation when broad storage access is off. */
 @Composable
-private fun StorageAccessWarning(hasAccess: Boolean, catalogOpen: Boolean) {
+private fun StorageAccessWarning(
+    hasAccess: Boolean,
+    catalogOpen: Boolean,
+    modifier: Modifier = Modifier,
+) {
     if (hasAccess) return
     Text(
         if (catalogOpen) {
@@ -402,7 +407,30 @@ private fun StorageAccessWarning(hasAccess: Boolean, catalogOpen: Boolean) {
         },
         color = MaterialTheme.colorScheme.error,
         fontSize = 12.sp,
+        modifier = modifier,
     )
+}
+
+/** "cataloged <date> · updated <date>" for a volume card, or "". */
+private fun volumeDatesLine(volume: CatalogDb.Volume): String = buildString {
+    volume.catalogDate?.let { append("cataloged $it") }
+    if (!volume.lastUpdateDate.isNullOrBlank()) {
+        if (isNotEmpty()) append(" · ")
+        append("updated " + volume.lastUpdateDate)
+    }
+}
+
+/** "Space snapshot: X total · Y free · Z used (P%)" when the catalog
+ *  recorded one (schema 25), or "". */
+private fun volumeSpaceLine(volume: CatalogDb.Volume): String = buildString {
+    val total = volume.totalSpace
+    val free = volume.freeSpace
+    if (total != null && free != null) {
+        append("Space snapshot: ${formatSize(total)} total")
+        append(" · ${formatSize(free)} free")
+        volume.usedSpace?.let { append(" · ${formatSize(it)} used") }
+        volume.usedPercent?.let { append(" ($it%)") }
+    }
 }
 
 /** Copies [source] to [dest], reporting progress at most every 32 MB. */
@@ -489,6 +517,7 @@ private fun copyUriWithProgress(
 private fun TabletCatalogLayout(
     catalogName: String,
     status: String,
+    hasStorageAccess: Boolean,
     volumes: List<CatalogDb.Volume>,
     crumbs: List<Crumb>,
     entries: List<CatalogDb.Entry>,
@@ -505,6 +534,9 @@ private fun TabletCatalogLayout(
 ) {
     var menuOpen by remember { mutableStateOf(false) }
     var statusOpen by remember { mutableStateOf(false) }
+    // Volume whose details dialog is open; opened by long-pressing a card in
+    // the master pane so the narrow pane itself stays dense.
+    var volumeInfo by remember { mutableStateOf<CatalogDb.Volume?>(null) }
     var masterTab by remember { mutableStateOf(0) }
     val selectedVolume = (crumbs.firstOrNull() as? Crumb.Volume)?.id
     LaunchedEffect(selectedVolume) {
@@ -517,10 +549,15 @@ private fun TabletCatalogLayout(
         PaddingValues(horizontal = 12.dp, vertical = 8.dp)
     }
 
-    Column(Modifier.fillMaxSize()) {
+    // Safe-drawing insets apply to the whole layout (like the phone screens):
+    // the header, the master pane and the detail pane all stay clear of the
+    // status bar, cutouts and the gesture-navigation region.
+    Column(
+        modifier = Modifier.fillMaxSize()
+            .windowInsetsPadding(WindowInsets.safeDrawing),
+    ) {
         Row(
             modifier = Modifier.fillMaxWidth()
-                .windowInsetsPadding(WindowInsets.safeDrawing)
                 .padding(horizontal = 16.dp, vertical = if (compactHeight) 0.dp else 8.dp)
                 .then(if (compactHeight) Modifier.height(36.dp) else Modifier),
             verticalAlignment = if (compactHeight) Alignment.Bottom else Alignment.CenterVertically,
@@ -585,6 +622,16 @@ private fun TabletCatalogLayout(
                     .semantics { liveRegion = LiveRegionMode.Polite },
             )
         }
+        // Persistent, non-blocking notice when broad storage access is off
+        // while a catalog is attached — the same warning the phone volume,
+        // folder and search screens show.
+        if (!hasStorageAccess) {
+            StorageAccessWarning(
+                hasStorageAccess,
+                catalogOpen = true,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = if (compactHeight) 2.dp else 4.dp),
+            )
+        }
         HorizontalDivider()
 
         Row(Modifier.fillMaxSize()) {
@@ -615,10 +662,14 @@ private fun TabletCatalogLayout(
                         items(volumes, key = { "volume-${it.id}" }) { volume ->
                             val selected = selectedVolume == volume.id
                             Card(
-                                modifier = Modifier.fillMaxWidth().clickable {
-                                    masterTab = 1
-                                    onVolume(volume)
-                                },
+                                modifier = Modifier.fillMaxWidth().combinedClickable(
+                                    // The tab switches to Path via the
+                                    // selectedVolume effect once the volume's
+                                    // crumbs land, never while stale ones show.
+                                    onClick = { onVolume(volume) },
+                                    onLongClickLabel = "Volume details",
+                                    onLongClick = { volumeInfo = volume },
+                                ),
                                 colors = CardDefaults.cardColors(
                                     containerColor = if (selected) {
                                         MaterialTheme.colorScheme.secondaryContainer
@@ -689,7 +740,11 @@ private fun TabletCatalogLayout(
                         fontWeight = FontWeight.Bold,
                         modifier = Modifier.semantics { heading() },
                     )
-                    Text("Choose a volume on the left to browse its folders and files.")
+                    Text(
+                        "Choose a volume on the left to browse its folders " +
+                                "and files. Long-press a volume for its " +
+                                "catalog details.",
+                    )
                 } else {
                     if (compactHeight) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -797,6 +852,48 @@ private fun TabletCatalogLayout(
             text = { Text(status) },
             confirmButton = {
                 TextButton(onClick = { statusOpen = false }) { Text("Close") }
+            },
+        )
+    }
+
+    // Long-press details for a master-pane volume card: the same information
+    // the phone volume screen shows (dates, space snapshot, description).
+    volumeInfo?.let { volume ->
+        AlertDialog(
+            onDismissRequest = { volumeInfo = null },
+            title = { Text(volume.name) },
+            text = {
+                Column(
+                    modifier = Modifier
+                        .heightIn(max = 420.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    volume.physicalPath?.let { Text("Path: $it") }
+                    // One date per line; the label column sizes to the widest
+                    // label so both timestamps start at the same x position.
+                    val catalogDate = volume.catalogDate?.takeIf { it.isNotBlank() }
+                    val updateDate = volume.lastUpdateDate?.takeIf { it.isNotBlank() }
+                    if (catalogDate != null || updateDate != null) {
+                        Row {
+                            Column(Modifier.width(IntrinsicSize.Max)) {
+                                if (catalogDate != null) Text("cataloged")
+                                if (updateDate != null) Text("updated")
+                            }
+                            Spacer(Modifier.width(8.dp))
+                            Column {
+                                if (catalogDate != null) Text(catalogDate)
+                                if (updateDate != null) Text(updateDate)
+                            }
+                        }
+                    }
+                    val space = volumeSpaceLine(volume)
+                    if (space.isNotEmpty()) Text(space)
+                    volume.description?.takeIf { it.isNotBlank() }?.let { Text(it) }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { volumeInfo = null }) { Text("Close") }
             },
         )
     }
@@ -1407,6 +1504,11 @@ private fun App(
 
     fun openVolume(volume: CatalogDb.Volume) {
         val h = handle ?: return
+        // Drop the previous volume's crumbs right away: the master pane must
+        // never present the old volume's path as if it belonged to the volume
+        // the user just picked. The query below repopulates them, and the
+        // tablet's tab effect switches to Path once they land.
+        crumbs = emptyList()
         val generation = openGeneration
         scope.launch {
             val rootId = try {
@@ -1474,7 +1576,10 @@ private fun App(
         val h = handle
         val crumb = crumbs.lastOrNull()
         if (h == null || crumb == null) {
+            // A listing cancelled mid-flight can leave entriesLoading set;
+            // the empty-crumbs state must always leave the flag clear.
             entries = emptyList()
+            entriesLoading = false
             return@LaunchedEffect
         }
         val key = when (crumb) {
@@ -1619,6 +1724,7 @@ private fun App(
                 TabletCatalogLayout(
                     catalogName = catalogName,
                     status = status,
+                    hasStorageAccess = hasAllFiles,
                     volumes = volumes,
                     crumbs = crumbs,
                     entries = entries,
@@ -1946,26 +2052,9 @@ private fun App(
                                     Column(Modifier.padding(12.dp)) {
                                         Text(v.name, fontWeight = FontWeight.Bold)
                                         v.physicalPath?.let { Text(it, fontSize = 13.sp) }
-                                        val meta = buildString {
-                                            v.catalogDate?.let { append("cataloged $it") }
-                                            if (!v.lastUpdateDate.isNullOrBlank()) {
-                                                if (isNotEmpty()) append(" · ")
-                                                append("updated " + v.lastUpdateDate)
-                                            }
-                                        }
+                                        val meta = volumeDatesLine(v)
                                         if (meta.isNotEmpty()) Text(meta, fontSize = 12.sp)
-                                        val spaceMeta = buildString {
-                                            val total = v.totalSpace
-                                            val free = v.freeSpace
-                                            if (total != null && free != null) {
-                                                append("Space snapshot: ${formatSize(total)} total")
-                                                append(" · ${formatSize(free)} free")
-                                                v.usedSpace?.let {
-                                                    append(" · ${formatSize(it)} used")
-                                                }
-                                                v.usedPercent?.let { append(" ($it%)") }
-                                            }
-                                        }
+                                        val spaceMeta = volumeSpaceLine(v)
                                         if (spaceMeta.isNotEmpty()) {
                                             Text(spaceMeta, fontSize = 12.sp)
                                         }

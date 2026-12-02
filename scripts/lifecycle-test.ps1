@@ -10,7 +10,10 @@
     own file descriptors. Only copies under test\ are pushed; originals are
     checked by MD5 before and after the run. The emulator is expected to keep
     the app process cached after Back, which is the lifecycle case that used
-    to leak the first Firebird attachment.
+    to leak the first Firebird attachment. Stage 8 resizes the display to
+    tablet viewports (restored in a finally block) and checks the two-pane
+    layout: browse, full-screen Search with Back, long-press volume details,
+    and the compact-landscape variant.
 
 .PARAMETER Serial
     Specific adb device/emulator serial. Uses the default device when omitted.
@@ -90,6 +93,21 @@ function Tap-Text {
     $x = ([int]$match.Groups[1].Value + [int]$match.Groups[3].Value) / 2
     $y = ([int]$match.Groups[2].Value + [int]$match.Groups[4].Value) / 2
     Invoke-Adb @("shell", "input", "tap", "$x", "$y") | Out-Null
+}
+
+# Long-press the center of a text node (input swipe to the same point,
+# held for 900 ms) — used for the tablet volume details dialog.
+function Hold-Text {
+    param([string]$Text)
+    $xml = Dump-Ui
+    $match = [regex]::Match(
+        $xml,
+        'text="' + [regex]::Escape($Text) + '"[^>]*bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"'
+    )
+    if (-not $match.Success) { throw "Could not find long-pressable text: $Text" }
+    $x = ([int]$match.Groups[1].Value + [int]$match.Groups[3].Value) / 2
+    $y = ([int]$match.Groups[2].Value + [int]$match.Groups[4].Value) / 2
+    Invoke-Adb @("shell", "input", "swipe", "$x", "$y", "$x", "$y", "900") | Out-Null
 }
 
 function Get-AppPid {
@@ -199,7 +217,7 @@ foreach ($local in $catalogs) {
 }
 Invoke-Adb @("shell", "logcat", "-c") | Out-Null
 
-Write-Host "1/7 VIEW -> Back -> second VIEW, same cached process"
+Write-Host "1/8 VIEW -> Back -> second VIEW, same cached process"
 Invoke-Adb @("shell", "am", "force-stop", $Pkg) | Out-Null
 Start-Sleep -Seconds 1
 Start-View $remote[$catalogs[1]]
@@ -214,20 +232,20 @@ Wait-Ui 'Schema version' | Out-Null
 if ((Get-AppPid) -ne $appPid) { throw "Process changed between file-manager opens." }
 Assert-SingleCatalog $appPid (Split-Path $remote[$catalogs[0]] -Leaf)
 
-Write-Host "2/7 Same URI delivered twice through onNewIntent"
+Write-Host "2/8 Same URI delivered twice through onNewIntent"
 Start-View $remote[$catalogs[0]]
 Start-Sleep -Seconds 2
 Wait-Ui 'Schema version' | Out-Null
 Assert-SingleCatalog $appPid (Split-Path $remote[$catalogs[0]] -Leaf)
 
-Write-Host "3/7 Back-to-back opens cannot overlap attachments"
+Write-Host "3/8 Back-to-back opens cannot overlap attachments"
 Start-View $remote[$catalogs[0]]
 Start-View $remote[$catalogs[1]]
 Start-Sleep -Seconds 2
 Wait-Ui 'Schema version' | Out-Null
 Assert-SingleCatalog $appPid (Split-Path $remote[$catalogs[1]] -Leaf)
 
-Write-Host "4/7 Replace catalog while a search is still running"
+Write-Host "4/8 Replace catalog while a search is still running"
 Invoke-Adb @("shell", "am", "force-stop", $Pkg) | Out-Null
 Start-Sleep -Seconds 1
 Invoke-Adb @(
@@ -242,7 +260,7 @@ Start-View $remote[$catalogs[1]]
 Wait-Ui 'Schema version' | Out-Null
 Assert-SingleCatalog $appPid (Split-Path $remote[$catalogs[1]] -Leaf)
 
-Write-Host "5/7 VIEW arriving during a copy is queued, not lost"
+Write-Host "5/8 VIEW arriving during a copy is queued, not lost"
 Start-View $remote[$catalogs[2]] -CopyDelayMs 2000
 Wait-Ui 'Copy & open' | Out-Null
 Tap-Text 'Copy & open'
@@ -255,7 +273,7 @@ $command = $target + @("shell", "run-as", $Pkg, "ls", "files/catalogs")
 $left = (& $Adb $command 2>$null)
 if ($left) { throw "Unused copy remained after queued VIEW: $left" }
 
-Write-Host "6/7 RW private copy is removed after Back"
+Write-Host "6/8 RW private copy is removed after Back"
 Start-View $remote[$catalogs[2]]
 Wait-Ui 'Copy & open' | Out-Null
 Tap-Text 'Copy & open'
@@ -269,7 +287,7 @@ $command = $target + @("shell", "run-as", $Pkg, "ls", "files/catalogs")
 $left = (& $Adb $command 2>$null)
 if ($left) { throw "Private copy files remained: $left" }
 
-Write-Host "7/7 Recent catalogs is below the primary controls"
+Write-Host "7/8 Recent catalogs is below the primary controls"
 Invoke-Adb @(
     "shell", "am", "start", "-n", "$Pkg/.MainActivity",
     "-a", "android.intent.action.MAIN", "-c", "android.intent.category.LAUNCHER"
@@ -280,6 +298,40 @@ $recent = [regex]::Match($xml, 'text="Recent catalogs"[^>]*bounds="\[(\d+),(\d+)
 if (-not $open.Success -or -not $recent.Success) { throw "Could not locate open/recent controls." }
 if ([int]$recent.Groups[2].Value -lt [int]$open.Groups[4].Value) {
     throw "Recent catalogs still moves the primary controls."
+}
+
+Write-Host "8/8 Tablet viewport: browse, search, long-press volume details"
+# 1600x2560 at density 420 is 610x975dp (tablet portrait, non-compact);
+# 2560x1200 is 975x457dp (tablet compact landscape). The finally block
+# restores the display size even when a check fails mid-stage.
+try {
+    Invoke-Adb @("shell", "wm", "size", "1600x2560") | Out-Null
+    Start-Sleep -Seconds 2
+    Start-View $remote[$catalogs[0]]
+    Wait-Ui 'Schema version' | Out-Null
+    Assert-SingleCatalog (Get-AppPid) (Split-Path $remote[$catalogs[0]] -Leaf)
+    $xml = Wait-Ui 'Select a volume'
+    if ($xml -notmatch 'text="Path"') { throw "Tablet master pane tabs missing." }
+    Tap-Text 'MOT_1_1'
+    Wait-Ui 'RECYCLE' | Out-Null
+    Tap-Text 'Search'
+    Wait-Ui 'File name contains' | Out-Null
+    Invoke-Adb @("shell", "input", "keyevent", "4") | Out-Null
+    Wait-Ui 'RECYCLE' | Out-Null
+    Tap-Text 'Volumes'
+    Wait-Ui 'WDE_4-1' | Out-Null
+    Hold-Text 'MOT_1_1'
+    Wait-Ui 'cataloged' | Out-Null
+    Invoke-Adb @("shell", "input", "keyevent", "4") | Out-Null
+    Wait-Ui 'RECYCLE' | Out-Null
+    Invoke-Adb @("shell", "wm", "size", "2560x1200") | Out-Null
+    Start-Sleep -Seconds 2
+    $xml = Dump-Ui
+    if ($xml -notmatch 'text="Path"') { throw "Compact-landscape tablet layout missing." }
+}
+finally {
+    Invoke-Adb @("shell", "wm", "size", "reset") | Out-Null
+    Start-Sleep -Seconds 1
 }
 
 foreach ($local in $catalogs) { Assert-Md5 $local $remote[$local] }
