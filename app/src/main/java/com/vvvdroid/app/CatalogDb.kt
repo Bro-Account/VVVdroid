@@ -157,7 +157,7 @@ object CatalogDb {
                         nativeCleanupPending = true,
                     )
                 } else {
-                    val nativeHandle = openCatalog(dbPath, firebirdHome)
+                    val nativeHandle = openCatalog(dbPath, firebirdHome, ATTACH_PLAIN)
                     val session = CatalogSession(nativeHandle)
                     val current = OwnedCatalog(session, privateCopyPath)
                     owned = current
@@ -223,14 +223,59 @@ object CatalogDb {
     /**
      * Must be called on [dispatcher]. Returns an owned handle even when attach
      * or transaction startup failed; [initializationError] carries the reason.
+     *
+     * [attachMode] mirrors the desktop's mode flip, which travels in the
+     * attach DPB (see vvvdroid_jni.cpp): the engine rewrites the header's
+     * read-only flag as part of the attach, needing exclusive access.
      */
-    external fun openCatalog(dbPath: String, firebirdHome: String): Long
+    external fun openCatalog(dbPath: String, firebirdHome: String, attachMode: Int): Long
+
+    /** Plain attach: the header's read-only flag governs (viewing only). */
+    const val ATTACH_PLAIN = 0
+
+    /** Force read-write: the scanner's RO→RW header flip. */
+    const val ATTACH_READ_WRITE = 1
+
+    /** Force read-only: restores the flag after a scan. */
+    const val ATTACH_READ_ONLY = 2
 
     /** Attach/transaction error retained on a returned handle, if any. */
     external fun initializationError(handle: Long): String?
 
     /** Must be called on [dispatcher]. */
     external fun closeCatalog(handle: Long)
+
+    // -- Write bridge (cataloging round) --------------------------------------
+    // Every call must run on [dispatcher] like all other native calls.
+
+    /** Starts the scanner's write transaction on the attached catalog. */
+    external fun beginWrite(handle: Long)
+
+    /** Commits the write transaction. */
+    external fun commitWrite(handle: Long)
+
+    /** Rolls the write transaction back. */
+    external fun rollbackWrite(handle: Long)
+
+    /**
+     * Runs parameterized DML on the write transaction and returns
+     * [inserts, updates, deletes] from the engine's statement info.
+     * [types] carries one binding character per placeholder:
+     * 's' string, 'i' 64-bit integer, 't' "YYYY-MM-DD HH:MM:SS" timestamp,
+     * 'n' SQL NULL.
+     */
+    external fun executeUpdate(
+        handle: Long,
+        sql: String,
+        params: Array<String?>,
+        types: String,
+    ): IntArray
+
+    /** Raw-handle string query for tooling that manages its own attachment
+     *  (the scan probe); deliberately bypasses the process-wide session
+     *  checks. The SQL must follow nativeQuery's all-character contract. */
+    fun queryHandle(handle: Long, sql: String): List<List<String?>> =
+        nativeQuery(handle, sql).map { it.toList() }
 
     /** Returns all volumes; each row = [id, name, description, physicalPath, catalogDate, lastUpdateDate]. */
     external fun listVolumes(handle: Long): Array<Array<String?>>

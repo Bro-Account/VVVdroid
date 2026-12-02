@@ -97,6 +97,7 @@ class MainActivity : ComponentActivity() {
                 autoPath = intent?.getStringExtra(EXTRA_CATALOG),
                 autoMode = intent?.getStringExtra(EXTRA_MODE) ?: MODE_AUTO,
                 autoSearch = intent?.getStringExtra(EXTRA_SEARCH),
+                autoProbe = intent?.getStringExtra(EXTRA_SCAN_PROBE),
                 viewUri = pendingView?.uri,
                 viewEventId = pendingView?.id ?: -1L,
                 onViewConsumed = { id ->
@@ -124,6 +125,8 @@ class MainActivity : ComponentActivity() {
         const val EXTRA_SEARCH = "vvv.search"
         // Debug-only automation hook; release builds ignore it.
         const val EXTRA_COPY_DELAY_MS = "vvv.copyDelayMs"
+        // Debug-only cataloging bridge probe (0.8-dev round); see runScanProbe.
+        const val EXTRA_SCAN_PROBE = "vvv.scanProbe"
         const val MODE_AUTO = "auto"
         const val MODE_COPY = "copy"
         const val MODE_INPLACE = "inplace"
@@ -257,7 +260,6 @@ private fun debugCopyDelayMs(activity: Activity): Long {
     val delay = activity.intent?.getStringExtra(MainActivity.EXTRA_COPY_DELAY_MS)
         ?.toLongOrNull() ?: 0L
     return delay.coerceIn(0L, 10_000L)
-        ?.coerceIn(0L, 10_000L) ?: 0L
 }
 
 /** Copies the Firebird runtime assets (conf, msg, tzdata) from the AAR to a
@@ -273,6 +275,145 @@ private fun ensureFirebirdHome(context: Context): String {
         }
     }
     return dst.absolutePath
+}
+
+/**
+ * Debug-only cataloging bridge probe (0.8-dev round). Exercises the write
+ * path end to end on a private copy in app storage:
+ *
+ * 1. RO→RW flip — attach with the DPB mode item; the engine rewrites the
+ *    header's read-only flag (exclusive access; the probe holds the only
+ *    attachment).
+ * 2. One write transaction: a new PATHS id from `GEN_PATHS_ID` (never MAX+1)
+ *    and a parameterized INSERT.
+ * 3. Commit, then RW→RO restore through another explicit-mode attach.
+ * 4. Read-back through a plain attach: the row exists and the header flag
+ *    is back, so the copy is a well-formed read-only catalog again.
+ *
+ * The source catalog is only ever read; the copy is deleted afterwards
+ * (and the read-only flag is restored even on failure). Launch with
+ * `-e vvv.scanProbe <path>`; results go to the VVVdroid log tag.
+ */
+private fun runScanProbe(activity: Activity, sourcePath: String) {
+    val source = File(sourcePath)
+    if (!source.isFile) {
+        Log.e("VVVdroid", "scan probe: source not found: $sourcePath")
+        return
+    }
+    val fbHome = try {
+        ensureFirebirdHome(activity)
+    } catch (e: Throwable) {
+        Log.e("VVVdroid", "scan probe: ${e.message}")
+        return
+    }
+    val dst = File(activity.filesDir, "probe-scan.vvv")
+    if (dst.exists()) dst.delete()
+    source.copyTo(dst)
+
+    var handle = 0L
+    var genId = -1L
+    var counts = IntArray(3)
+    var totalPaths = -1L
+    var rowById = listOf("<no row>", "", "")
+    var readBack = -1L
+    var roRestored = false
+    var failure: Throwable? = null
+    try {
+        // 1. RO -> RW: the engine rewrites the header flag as part of this
+        //    attach; nothing else is attached, so exclusivity holds.
+        handle = CatalogDb.openCatalog(
+            dst.absolutePath, fbHome, CatalogDb.ATTACH_READ_WRITE
+        )
+        CatalogDb.initializationError(handle)?.let { throw IllegalStateException(it) }
+
+        // An existing volume id, so the row satisfies any foreign key.
+        val volumeId = CatalogDb.queryHandle(
+            handle, "SELECT CAST(MIN(VOLUME_ID) AS VARCHAR(20)) FROM VOLUMES"
+        ).first()[0]!!.toLong()
+
+        try {
+            CatalogDb.beginWrite(handle)
+            // 2. New PATHS id from the generator — never MAX+1 (generators
+            //    are non-transactional, so the read transaction is fine).
+            genId = CatalogDb.queryHandle(
+                handle,
+                "SELECT CAST(GEN_ID(GEN_PATHS_ID, 1) AS VARCHAR(20)) FROM RDB\$DATABASE"
+            ).first()[0]!!.toLong()
+            counts = CatalogDb.executeUpdate(
+                handle,
+                "INSERT INTO PATHS (PATH_ID, VOLUME_ID, PATH_NAME, FATHER_ID) " +
+                        "VALUES (?, ?, ?, ?)",
+                arrayOf(genId.toString(), volumeId.toString(), "VVVdroid scan probe", null),
+                "iisn",
+            )
+            CatalogDb.commitWrite(handle)
+        } catch (e: Throwable) {
+            try { CatalogDb.rollbackWrite(handle) } catch (_: Throwable) { }
+            throw e
+        }
+        CatalogDb.closeCatalog(handle)
+        handle = 0
+
+        // 3. RW -> RO restore (same exclusivity rules as the flip).
+        handle = CatalogDb.openCatalog(
+            dst.absolutePath, fbHome, CatalogDb.ATTACH_READ_ONLY
+        )
+        CatalogDb.initializationError(handle)?.let { throw IllegalStateException(it) }
+        CatalogDb.closeCatalog(handle)
+        handle = 0
+
+        // 4. Read-back through a plain attach.
+        handle = CatalogDb.openCatalog(
+            dst.absolutePath, fbHome, CatalogDb.ATTACH_PLAIN
+        )
+        CatalogDb.initializationError(handle)?.let { throw IllegalStateException(it) }
+        val totalPathsRead = CatalogDb.queryHandle(
+            handle, "SELECT CAST(COUNT(*) AS VARCHAR(20)) FROM PATHS"
+        ).first()[0]!!.toLong()
+        totalPaths = totalPathsRead
+        rowById = CatalogDb.queryHandle(
+            handle,
+            "SELECT CAST(PATH_ID AS VARCHAR(20)), CAST(VOLUME_ID AS VARCHAR(20)), " +
+                    "CAST(PATH_NAME AS VARCHAR(100)) FROM PATHS WHERE PATH_ID = $genId"
+        ).firstOrNull()?.map { it.orEmpty() } ?: listOf("<no row>", "", "")
+        readBack = CatalogDb.queryHandle(
+            handle,
+            "SELECT CAST(COUNT(*) AS VARCHAR(20)) FROM PATHS " +
+                    "WHERE PATH_NAME = 'VVVdroid scan probe'"
+        ).first()[0]!!.toLong()
+        roRestored = CatalogDb.dbReadOnly(handle)
+        if (!roRestored) throw IllegalStateException("header flag was not restored")
+        CatalogDb.closeCatalog(handle)
+        handle = 0
+    } catch (e: Throwable) {
+        failure = e
+    } finally {
+        if (handle != 0L) {
+            try { CatalogDb.closeCatalog(handle) } catch (_: Throwable) { }
+        }
+        if (failure != null) {
+            // Never leave the copy behind read-write.
+            try {
+                val rh = CatalogDb.openCatalog(
+                    dst.absolutePath, fbHome, CatalogDb.ATTACH_READ_ONLY
+                )
+                CatalogDb.initializationError(rh)?.let { throw IllegalStateException(it) }
+                CatalogDb.closeCatalog(rh)
+            } catch (_: Throwable) { }
+        }
+        dst.delete()
+    }
+
+    if (failure != null) {
+        Log.e("VVVdroid", "scan probe FAILED: ${failure.message}", failure)
+    } else {
+        Log.i(
+            "VVVdroid",
+            "scan probe ok: genId=$genId inserts=${counts[0]} updates=${counts[1]} " +
+                    "deletes=${counts[2]} totalPaths=$totalPaths rowById=${rowById.joinToString("/")} " +
+                    "readBack=$readBack roRestored=$roRestored"
+        )
+    }
 }
 
 /** Best-effort mapping of a content:// URI to a real file for local
@@ -905,6 +1046,7 @@ private fun App(
     autoPath: String?,
     autoMode: String,
     autoSearch: String? = null,
+    autoProbe: String? = null,
     viewUri: Uri? = null,
     viewEventId: Long = -1L,
     onViewConsumed: (Long) -> Unit = {},
@@ -1568,6 +1710,17 @@ private fun App(
         viewConsumed = viewEventId
         onViewConsumed(viewEventId)
         openIncoming(uri)
+    }
+
+    // Debug-only cataloging bridge probe (0.8-dev round): proves the RO→RW
+    // flip, generator-backed inserts, commit, the RO restore and the
+    // read-back on a private copy. Release builds ignore the extra.
+    LaunchedEffect(autoProbe) {
+        val source = autoProbe?.takeIf { it.isNotBlank() } ?: return@LaunchedEffect
+        val debuggable =
+            (activity.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
+        if (!debuggable) return@LaunchedEffect
+        withContext(CatalogDb.dispatcher) { runScanProbe(activity, source) }
     }
 
     // Folder contents of the current screen, loaded off the UI thread. The

@@ -21,6 +21,9 @@ struct CatalogHandle {
     // FB_API_HANDLE is `unsigned int` on this platform (not a pointer)
     isc_db_handle db = 0;
     isc_tr_handle tr = 0;
+    // Cataloging write transaction (isc_tpb_write), separate from the read
+    // transaction so browsing queries are untouched while a scan runs.
+    isc_tr_handle writeTr = 0;
     // Attach/transaction failures return the handle to Kotlin so process-wide
     // ownership can retry detach instead of discarding a live attachment.
     std::string initializationError;
@@ -189,7 +192,7 @@ jobjectArray runStringQuery(JNIEnv* env, CatalogHandle* h, const char* sql,
 extern "C" {
 
 // ---------------------------------------------------------------------------
-// openCatalog(dbPath, firebirdHome) -> handle
+// openCatalog(dbPath, firebirdHome, attachMode) -> handle
 //
 // Attaches the catalog with a read-only transaction (isc_tpb_read_only), so
 // no garbage collection or record-version writes are triggered by us.
@@ -201,10 +204,20 @@ extern "C" {
 // can warn when the catalog is read-write and may be modified on open.
 // Attach/transaction errors are returned through initializationError rather
 // than discarding a partially attached handle; Kotlin owns its cleanup.
+//
+// attachMode (mirrors the desktop CFirebirdDB::SetReadOnly, which flips the
+// header's read-only flag purely through the attach DPB, item
+// isc_dpb_set_db_readonly = 64):
+//   0 = plain attach; the header flag governs (the only mode for viewing —
+//       attaching a flagged catalog then provably writes nothing);
+//   1 = force read-write: the engine rewrites hdr_read_only as part of this
+//       attach, which requires exclusive access (a second live attachment
+//       fails with "in use") — the scanner's RO->RW flip;
+//   2 = force read-only: restores the flag after a scan (RW->RO).
 // ---------------------------------------------------------------------------
 JNIEXPORT jlong JNICALL
 Java_com_vvvdroid_app_CatalogDb_openCatalog(JNIEnv* env, jclass, jstring jDbPath,
-                                            jstring jFirebirdHome) {
+                                            jstring jFirebirdHome, jint jAttachMode) {
     const char* dbPath = env->GetStringUTFChars(jDbPath, nullptr);
     const char* fbHome = env->GetStringUTFChars(jFirebirdHome, nullptr);
 
@@ -227,6 +240,14 @@ Java_com_vvvdroid_app_CatalogDb_openCatalog(JNIEnv* env, jclass, jstring jDbPath
     putDpbItem(p, isc_dpb_utf8_filename, "\x01", 1);
     putDpbItem(p, isc_dpb_lc_ctype, "UTF8", 4);
     putDpbItem(p, isc_dpb_user_name, "SYSDBA", 6);
+    // The mode flip travels in the attach DPB (same mechanism as the
+    // desktop's CFirebirdDB::SetReadOnly -> ibpp database.cpp): the engine
+    // rewrites the header flag as part of the attach, which is why it needs
+    // exclusive access. Plain viewing attaches never send the item.
+    if (jAttachMode == 1 || jAttachMode == 2) {
+        const char modeByte = (jAttachMode == 2) ? 1 : 0;
+        putDpbItem(p, isc_dpb_set_db_readonly, &modeByte, 1);
+    }
 
     ISC_STATUS_ARRAY status;
     auto* h = new CatalogHandle();
@@ -390,6 +411,255 @@ Java_com_vvvdroid_app_CatalogDb_nativeQuery(JNIEnv* env, jclass, jlong jHandle, 
 }
 
 // ---------------------------------------------------------------------------
+// Write bridge for the cataloging scanner (0.8-dev round).
+//
+// beginWrite(handle) starts a dedicated isc_tpb_write transaction on the
+// current attachment; executeUpdate() runs parameterized DML on it and
+// reports [inserts, updates, deletes] from isc_info_sql_records;
+// commitWrite()/rollbackWrite() finish it. All calls must run on the single
+// database worker, like every other native call.
+//
+// Parameters are bound with one type character per placeholder:
+//   's' string, 'i' 64-bit integer, 't' "YYYY-MM-DD HH:MM:SS" timestamp,
+//   'n' SQL NULL.
+// ---------------------------------------------------------------------------
+JNIEXPORT void JNICALL
+Java_com_vvvdroid_app_CatalogDb_beginWrite(JNIEnv* env, jclass, jlong jHandle) {
+    auto* h = reinterpret_cast<CatalogHandle*>(static_cast<intptr_t>(jHandle));
+    if (h == nullptr || h->db == 0) {
+        throwJava(env, "catalog not open");
+        return;
+    }
+    if (h->writeTr != 0) {
+        throwJava(env, "a write transaction is already active");
+        return;
+    }
+    // Same shape as the read transaction, but isc_tpb_write.
+    static const char tpb[] = {isc_tpb_version1, isc_tpb_write,
+                               isc_tpb_concurrency, isc_tpb_wait};
+    ISC_STATUS_ARRAY status;
+    if (isc_start_transaction(status, &h->writeTr, 1, &h->db, sizeof(tpb), tpb)) {
+        h->writeTr = 0;
+        throwJava(env, "beginWrite: " + fbErrorText(status));
+    }
+}
+
+JNIEXPORT void JNICALL
+Java_com_vvvdroid_app_CatalogDb_commitWrite(JNIEnv* env, jclass, jlong jHandle) {
+    auto* h = reinterpret_cast<CatalogHandle*>(static_cast<intptr_t>(jHandle));
+    if (h == nullptr || h->writeTr == 0) {
+        throwJava(env, "no write transaction");
+        return;
+    }
+    ISC_STATUS_ARRAY status;
+    if (isc_commit_transaction(status, &h->writeTr)) {
+        // Keep writeTr on failure so the caller can still roll back.
+        throwJava(env, "commitWrite: " + fbErrorText(status));
+        return;
+    }
+    h->writeTr = 0;
+}
+
+JNIEXPORT void JNICALL
+Java_com_vvvdroid_app_CatalogDb_rollbackWrite(JNIEnv* env, jclass, jlong jHandle) {
+    auto* h = reinterpret_cast<CatalogHandle*>(static_cast<intptr_t>(jHandle));
+    if (h == nullptr || h->writeTr == 0) {
+        throwJava(env, "no write transaction");
+        return;
+    }
+    ISC_STATUS_ARRAY status;
+    if (isc_rollback_transaction(status, &h->writeTr)) {
+        throwJava(env, "rollbackWrite: " + fbErrorText(status));
+        return;
+    }
+    h->writeTr = 0;
+}
+
+// executeUpdate(handle, sql, params, types) -> int[3] {inserts, updates,
+// deletes}. The statement runs on the write transaction; the counts come
+// from isc_info_sql_records (parsed with isc_vax_integer, the canonical
+// info-buffer decoder — items are <token><2-byte length><value>).
+JNIEXPORT jintArray JNICALL
+Java_com_vvvdroid_app_CatalogDb_executeUpdate(JNIEnv* env, jclass, jlong jHandle,
+                                             jstring jSql, jobjectArray jParams,
+                                             jstring jTypes) {
+    auto* h = reinterpret_cast<CatalogHandle*>(static_cast<intptr_t>(jHandle));
+    if (h == nullptr || h->db == 0) {
+        throwJava(env, "catalog not open");
+        return nullptr;
+    }
+    if (h->writeTr == 0) {
+        throwJava(env, "executeUpdate: no write transaction");
+        return nullptr;
+    }
+
+    const char* sql = env->GetStringUTFChars(jSql, nullptr);
+    const char* types = env->GetStringUTFChars(jTypes, nullptr);
+    const jsize paramCount =
+        jParams != nullptr ? env->GetArrayLength(jParams) : 0;
+    const size_t typeCount = types != nullptr ? std::strlen(types) : 0;
+
+    ISC_STATUS_ARRAY status;
+    isc_stmt_handle stmt = 0;
+
+    // Reused for the input describe: prepare reports the output columns
+    // (none for DML), describe_bind then reports the input parameters.
+    XSQLDA* sqlda = static_cast<XSQLDA*>(malloc(XSQLDA_LENGTH(1)));
+    sqlda->sqln = 1;
+    sqlda->version = 1;
+    short boundParams = 0;
+
+    auto releaseParams = [&]() {
+        if (sqlda == nullptr) return;
+        for (short i = 0; i < boundParams; ++i) {
+            free(sqlda->sqlvar[i].sqldata);
+            free(sqlda->sqlvar[i].sqlind);
+        }
+        free(sqlda);
+        sqlda = nullptr;
+    };
+    auto releaseAll = [&]() {
+        releaseParams();
+        if (stmt != 0) {
+            ISC_STATUS_ARRAY ignored;
+            isc_dsql_free_statement(ignored, &stmt, DSQL_drop);
+            stmt = 0;
+        }
+    };
+    auto fail = [&](const std::string& msg) {
+        releaseAll();
+        if (sql != nullptr) env->ReleaseStringUTFChars(jSql, sql);
+        if (types != nullptr) env->ReleaseStringUTFChars(jTypes, types);
+        throwJava(env, "executeUpdate: " + msg);
+    };
+
+    if (isc_dsql_allocate_statement(status, &h->db, &stmt) ||
+        isc_dsql_prepare(status, &h->writeTr, &stmt, 0,
+                         const_cast<char*>(sql), 3, sqlda)) {
+        fail(fbErrorText(status));
+        return nullptr;
+    }
+
+    if (isc_dsql_describe_bind(status, &stmt, 3, sqlda)) {
+        fail(fbErrorText(status));
+        return nullptr;
+    }
+    if (sqlda->sqld > sqlda->sqln) {
+        const int params = sqlda->sqld;
+        free(sqlda);
+        boundParams = 0; // buffers below boundCols were never allocated
+        sqlda = static_cast<XSQLDA*>(malloc(XSQLDA_LENGTH(params)));
+        sqlda->sqln = params;
+        sqlda->version = 1;
+        if (isc_dsql_describe_bind(status, &stmt, 3, sqlda)) {
+            fail(fbErrorText(status));
+            return nullptr;
+        }
+    }
+    const short params = sqlda->sqld;
+    if (params != paramCount || typeCount != static_cast<size_t>(paramCount)) {
+        fail("statement expects " + std::to_string(params) +
+             " parameters, got " + std::to_string(paramCount) +
+             " values / " + std::to_string(typeCount) + " types");
+        return nullptr;
+    }
+
+    for (short i = 0; i < params; ++i) {
+        XSQLVAR& var = sqlda->sqlvar[i];
+        const char type = types[i];
+        var.sqldata = nullptr;
+        var.sqlind = static_cast<short*>(malloc(sizeof(short)));
+        *var.sqlind = 0;
+        ++boundParams;
+
+        jstring js = static_cast<jstring>(env->GetObjectArrayElement(jParams, i));
+        const char* s = (js != nullptr) ? env->GetStringUTFChars(js, nullptr) : "";
+
+        if (type == 'n') {
+            var.sqltype = SQL_VARYING + 1;
+            var.sqldata = static_cast<char*>(calloc(1, 2));
+            *var.sqlind = -1;
+        } else if (type == 'i') {
+            const long long v = std::strtoll(s, nullptr, 10);
+            var.sqltype = SQL_INT64 + 1;
+            var.sqllen = sizeof(ISC_INT64);
+            var.sqldata = static_cast<char*>(malloc(sizeof(ISC_INT64)));
+            std::memcpy(var.sqldata, &v, sizeof(v));
+        } else if (type == 't') {
+            struct tm t = {};
+            int y = 1900, mo = 1, d = 1, hh = 0, mi = 0, ss = 0;
+            if (std::sscanf(s, "%d-%d-%d %d:%d:%d", &y, &mo, &d, &hh, &mi, &ss) < 3) {
+                if (js != nullptr) env->ReleaseStringUTFChars(js, s);
+                fail("bad timestamp parameter: \"" + std::string(s) + "\"");
+                return nullptr;
+            }
+            t.tm_year = y - 1900; t.tm_mon = mo - 1; t.tm_mday = d;
+            t.tm_hour = hh; t.tm_min = mi; t.tm_sec = ss;
+            ISC_TIMESTAMP ts;
+            // Field-mapping conversion (days/microseconds since epoch
+            // anchors), no timezone involved: the value round-trips with
+            // the text CASTs used everywhere else.
+            isc_encode_timestamp(&t, &ts);
+            var.sqltype = SQL_TIMESTAMP + 1;
+            var.sqllen = sizeof(ISC_TIMESTAMP);
+            var.sqldata = static_cast<char*>(malloc(sizeof(ISC_TIMESTAMP)));
+            std::memcpy(var.sqldata, &ts, sizeof(ts));
+        } else if (type == 's') {
+            const size_t len = std::strlen(s);
+            var.sqltype = SQL_VARYING + 1;
+            var.sqldata = static_cast<char*>(malloc(len + 2));
+            var.sqldata[0] = static_cast<char>(len & 0xFF);
+            var.sqldata[1] = static_cast<char>((len >> 8) & 0xFF);
+            std::memcpy(var.sqldata + 2, s, len);
+        } else {
+            if (js != nullptr) env->ReleaseStringUTFChars(js, s);
+            fail(std::string("unknown parameter type '") + type + "'");
+            return nullptr;
+        }
+
+        if (js != nullptr) env->ReleaseStringUTFChars(js, s);
+    }
+
+    if (isc_dsql_execute(status, &h->writeTr, &stmt, 3, sqlda)) {
+        fail(fbErrorText(status));
+        return nullptr;
+    }
+
+    int inserted = 0, updated = 0, deleted = 0;
+    const char request[] = {isc_info_sql_records};
+    char info[64];
+    if (isc_dsql_sql_info(status, &stmt, sizeof(request), request,
+                          sizeof(info), info)) {
+        fail(fbErrorText(status));
+        return nullptr;
+    }
+    if ((static_cast<unsigned char>(info[0]) == isc_info_sql_records)) {
+        const int cluster = isc_vax_integer(info + 1, 2);
+        int i = 3;
+        const int end = 3 + cluster;
+        while (i + 3 <= end && i + 3 < static_cast<int>(sizeof(info))) {
+            const int token = static_cast<unsigned char>(info[i]);
+            if (token == isc_info_end) break;
+            const int len = isc_vax_integer(info + i + 1, 2);
+            const int value = (len >= 4) ? isc_vax_integer(info + i + 3, 4) : 0;
+            if (token == isc_info_req_insert_count) inserted = value;
+            else if (token == isc_info_req_update_count) updated = value;
+            else if (token == isc_info_req_delete_count) deleted = value;
+            i += 3 + len;
+        }
+    }
+
+    releaseAll();
+    env->ReleaseStringUTFChars(jSql, sql);
+    env->ReleaseStringUTFChars(jTypes, types);
+
+    jint counts[3] = {inserted, updated, deleted};
+    jintArray out = env->NewIntArray(3);
+    env->SetIntArrayRegion(out, 0, 3, counts);
+    return out;
+}
+
+// ---------------------------------------------------------------------------
 // dbReadOnly(handle) -> true when the catalog's header page carries the
 // persistent read-only flag (hdr_read_only) => the engine provably writes
 // nothing. false = read-write database: opening it may modify the file.
@@ -411,10 +681,11 @@ Java_com_vvvdroid_app_CatalogDb_dbReadOnly(JNIEnv* env, jclass, jlong jHandle) {
         return JNI_FALSE;
     }
 
-    // one info item: <byte item> <2-byte big-endian length> <value bytes>
+    // one info item: <byte item> <2-byte length> <value bytes>; the
+    // canonical decoder is isc_vax_integer (little-endian, like every info
+    // buffer value).
     if (buffer[0] == isc_info_db_read_only) {
-        const int len = (static_cast<unsigned char>(buffer[1]) << 8) |
-                        static_cast<unsigned char>(buffer[2]);
+        const int len = isc_vax_integer(buffer + 1, 2);
         if (len >= 1)
             return buffer[3] ? JNI_TRUE : JNI_FALSE;
     }
@@ -481,6 +752,11 @@ Java_com_vvvdroid_app_CatalogDb_closeCatalog(JNIEnv* env, jclass, jlong jHandle)
     auto* h = reinterpret_cast<CatalogHandle*>(static_cast<intptr_t>(jHandle));
     if (h == nullptr) return;
     ISC_STATUS_ARRAY status;
+    // An unfinished scan transaction is rolled back with the read one.
+    if (h->writeTr != 0 && isc_rollback_transaction(status, &h->writeTr) != 0) {
+        __android_log_print(ANDROID_LOG_ERROR, "VVVdroid", "write rollback: %s",
+                            fbErrorText(status).c_str());
+    }
     if (h->tr != 0 && isc_rollback_transaction(status, &h->tr) != 0) {
         // Detach still performs transaction cleanup; report the rollback
         // failure but do not lose the database handle because of it.
