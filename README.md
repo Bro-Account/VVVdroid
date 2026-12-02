@@ -11,6 +11,9 @@ companion to the desktop app
   <img src="docs/screenshot-volumes.jpg" alt="VVVdroid volume overview with search and options" width="320">
   <img src="docs/screenshot.jpg" alt="VVVdroid browsing a catalog volume" width="320">
 </p>
+<p align="center">
+  <img src="docs/screenshot-tablet.jpg" alt="VVVdroid two-pane tablet layout with volume navigation and folder contents" width="480">
+</p>
 
 - Opens the catalog files in place, wherever they are stored (e.g. in a
   synced folder) — multi-GB catalogs are never copied into app storage
@@ -34,6 +37,10 @@ companion to the desktop app
   copy, and an unclean exit is cleaned up on the next start.
 - Browses one hierarchy level per screen (volumes → folders → files, like
   KeePassDroid): no desktop-style tree, system back returns one level.
+- On wide screens (600dp and up) a persistent two-pane layout shows the
+  volume and path navigation beside the folder contents, with a denser
+  variant for short landscape windows; phones keep the one-level-per-screen
+  flow. Long-press a volume for its catalog details.
 - Searches file names case-insensitively across all volumes (first 500 hits)
   and shows the volume and folder path of every result.
 - Uses the official Firebird 5 Android build
@@ -51,11 +58,13 @@ them once.
 
 ## Status
 
-Version 0.6 opens catalogs in place or as a private copy, browses volumes,
+Version 0.7 opens catalogs in place or as a private copy, browses volumes,
 folders and files, shows file info and stored audio tags, searches file names
 across all volumes, and supports file-manager hand-offs, recent catalogs,
-storage-access controls and display settings. Cataloging Android storage into
-a volume is planned for a future release.
+storage-access controls and display settings. Wide screens (600dp and up) get
+a persistent two-pane tablet layout with volume navigation beside the folder
+contents. Cataloging Android storage into a volume is planned for a future
+release.
 
 Folder listings come from the `PATHS` tree (`VOLUME_ID` + `FATHER_ID`) and
 the files attached to that path (`FILES.PATH_ID`); a folder's own `FILES`
