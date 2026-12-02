@@ -271,6 +271,21 @@ object CatalogDb {
         types: String,
     ): IntArray
 
+    /**
+     * Prepares [sql] once on the write transaction and returns a statement
+     * index for repeated [executePrepared] calls — the scanner's per-row
+     * path, avoiding a prepare/describe per row. Statements are freed
+     * automatically on commit, rollback and close.
+     */
+    external fun prepareUpdate(handle: Long, sql: String, types: String): Int
+
+    /** Executes a prepared statement with fresh parameter values. */
+    external fun executePrepared(
+        handle: Long,
+        statement: Int,
+        params: Array<String?>,
+    ): IntArray
+
     /** Raw-handle string query for tooling that manages its own attachment
      *  (the scan probe); deliberately bypasses the process-wide session
      *  checks. The SQL must follow nativeQuery's all-character contract. */

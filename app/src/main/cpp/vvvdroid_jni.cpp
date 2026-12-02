@@ -24,6 +24,15 @@ struct CatalogHandle {
     // Cataloging write transaction (isc_tpb_write), separate from the read
     // transaction so browsing queries are untouched while a scan runs.
     isc_tr_handle writeTr = 0;
+    // DSQL statements prepared once and re-executed per row by the scanner.
+    // Freed automatically on commit, rollback and close (they are linked to
+    // the write transaction, which lives for exactly one scan).
+    struct Prepared {
+        isc_stmt_handle stmt = 0;
+        XSQLDA* sqlda = nullptr; // input descriptor, reused per execution
+        std::string types;
+    };
+    std::vector<Prepared> prepared;
     // Attach/transaction failures return the handle to Kotlin so process-wide
     // ownership can retry detach instead of discarding a live attachment.
     std::string initializationError;
@@ -185,6 +194,143 @@ jobjectArray runStringQuery(JNIEnv* env, CatalogHandle* h, const char* sql,
     env->DeleteLocalRef(stringCls);
     env->DeleteLocalRef(strArrayCls);
     return result;
+}
+
+// Frees the per-execution parameter buffers bound by [bindParams]; NULL
+// entries (set on failure inside an iteration) are skipped.
+void freeBoundParams(XSQLDA* sqlda, short boundParams) {
+    if (sqlda == nullptr) return;
+    for (short i = 0; i < boundParams; ++i) {
+        free(sqlda->sqlvar[i].sqldata);
+        free(sqlda->sqlvar[i].sqlind);
+    }
+}
+
+// Binds UTF-8 parameters into an already-described input XSQLDA, one type
+// character per placeholder: 's' string, 'i' 64-bit integer, 't' timestamp
+// text "YYYY-MM-DD HH:MM:SS", 'n' SQL NULL. Buffers are freshly allocated
+// per call and must be released with [freeBoundParams] by the caller on
+// both success and failure. Returns false with [error] set on a count
+// mismatch, an unknown type character or a malformed timestamp.
+bool bindParams(JNIEnv* env, XSQLDA* sqlda, jobjectArray jParams,
+                const char* types, short* boundParams, std::string* error) {
+    const jsize paramCount = jParams != nullptr ? env->GetArrayLength(jParams) : 0;
+    const size_t typeCount = types != nullptr ? std::strlen(types) : 0;
+    const short params = sqlda->sqld;
+    if (params != paramCount || typeCount != static_cast<size_t>(paramCount)) {
+        *error = "statement expects " + std::to_string(params) +
+                 " parameters, got " + std::to_string(paramCount) +
+                 " values / " + std::to_string(typeCount) + " types";
+        return false;
+    }
+    for (short i = 0; i < params; ++i) {
+        XSQLVAR& var = sqlda->sqlvar[i];
+        const char type = types[i];
+        var.sqldata = nullptr;
+        var.sqlind = static_cast<short*>(malloc(sizeof(short)));
+        *var.sqlind = 0;
+        ++(*boundParams);
+
+        jstring js = static_cast<jstring>(env->GetObjectArrayElement(jParams, i));
+        const char* s = (js != nullptr) ? env->GetStringUTFChars(js, nullptr) : "";
+        if (s == nullptr) {
+            *error = "unreadable parameter value";
+            if (js != nullptr) env->DeleteLocalRef(js);
+            return false;
+        }
+
+        if (type == 'n') {
+            var.sqltype = SQL_VARYING + 1;
+            var.sqldata = static_cast<char*>(calloc(1, 2));
+            *var.sqlind = -1;
+        } else if (type == 'i') {
+            const long long v = std::strtoll(s, nullptr, 10);
+            var.sqltype = SQL_INT64 + 1;
+            var.sqllen = sizeof(ISC_INT64);
+            var.sqldata = static_cast<char*>(malloc(sizeof(ISC_INT64)));
+            if (var.sqldata != nullptr) std::memcpy(var.sqldata, &v, sizeof(v));
+        } else if (type == 't') {
+            struct tm t = {};
+            int y = 1900, mo = 1, d = 1, hh = 0, mi = 0, ss = 0;
+            if (std::sscanf(s, "%d-%d-%d %d:%d:%d", &y, &mo, &d, &hh, &mi, &ss) < 3) {
+                *error = "bad timestamp parameter: \"" + std::string(s) + "\"";
+                env->ReleaseStringUTFChars(js, s);
+                env->DeleteLocalRef(js);
+                return false;
+            }
+            t.tm_year = y - 1900; t.tm_mon = mo - 1; t.tm_mday = d;
+            t.tm_hour = hh; t.tm_min = mi; t.tm_sec = ss;
+            ISC_TIMESTAMP ts;
+            // Field-mapping conversion (days/microseconds since epoch
+            // anchors), no timezone involved: the value round-trips with
+            // the text CASTs used everywhere else.
+            isc_encode_timestamp(&t, &ts);
+            var.sqltype = SQL_TIMESTAMP + 1;
+            var.sqllen = sizeof(ISC_TIMESTAMP);
+            var.sqldata = static_cast<char*>(malloc(sizeof(ISC_TIMESTAMP)));
+            if (var.sqldata != nullptr) std::memcpy(var.sqldata, &ts, sizeof(ts));
+        } else if (type == 's') {
+            const size_t len = std::strlen(s);
+            var.sqltype = SQL_VARYING + 1;
+            var.sqldata = static_cast<char*>(malloc(len + 2));
+            if (var.sqldata != nullptr) {
+                var.sqldata[0] = static_cast<char>(len & 0xFF);
+                var.sqldata[1] = static_cast<char>((len >> 8) & 0xFF);
+                std::memcpy(var.sqldata + 2, s, len);
+            }
+        } else {
+            *error = std::string("unknown parameter type '") + type + "'";
+            env->ReleaseStringUTFChars(js, s);
+            env->DeleteLocalRef(js);
+            return false;
+        }
+
+        env->ReleaseStringUTFChars(js, s);
+        env->DeleteLocalRef(js);
+    }
+    return true;
+}
+
+// Reads [inserts, updates, deletes] from a statement's
+// isc_info_sql_records cluster. The canonical info-buffer decoder is
+// isc_vax_integer (items are <token><2-byte length><value>).
+bool statementCounts(isc_stmt_handle stmt, int counts[3]) {
+    counts[0] = counts[1] = counts[2] = 0;
+    const char request[] = {isc_info_sql_records};
+    char info[64];
+    ISC_STATUS_ARRAY status;
+    if (isc_dsql_sql_info(status, &stmt, sizeof(request), request,
+                          sizeof(info), info)) {
+        return false;
+    }
+    if (static_cast<unsigned char>(info[0]) != isc_info_sql_records) return true;
+    const int cluster = isc_vax_integer(info + 1, 2);
+    int i = 3;
+    const int end = 3 + cluster;
+    while (i + 3 <= end && i + 3 < static_cast<int>(sizeof(info))) {
+        const int token = static_cast<unsigned char>(info[i]);
+        if (token == isc_info_end) break;
+        const int len = isc_vax_integer(info + i + 1, 2);
+        const int value = (len >= 4) ? isc_vax_integer(info + i + 3, 4) : 0;
+        if (token == isc_info_req_insert_count) counts[0] = value;
+        else if (token == isc_info_req_update_count) counts[1] = value;
+        else if (token == isc_info_req_delete_count) counts[2] = value;
+        i += 3 + len;
+    }
+    return true;
+}
+
+// Frees all prepared statements of a handle; they are linked to the write
+// transaction, whose lifetime is exactly one scan.
+void dropPrepared(CatalogHandle* h) {
+    for (auto& p : h->prepared) {
+        if (p.stmt != 0) {
+            ISC_STATUS_ARRAY ignored;
+            isc_dsql_free_statement(ignored, &p.stmt, DSQL_drop);
+        }
+        free(p.sqlda);
+    }
+    h->prepared.clear();
 }
 
 } // namespace
@@ -452,6 +598,7 @@ Java_com_vvvdroid_app_CatalogDb_commitWrite(JNIEnv* env, jclass, jlong jHandle) 
         return;
     }
     ISC_STATUS_ARRAY status;
+    dropPrepared(h);
     if (isc_commit_transaction(status, &h->writeTr)) {
         // Keep writeTr on failure so the caller can still roll back.
         throwJava(env, "commitWrite: " + fbErrorText(status));
@@ -468,6 +615,7 @@ Java_com_vvvdroid_app_CatalogDb_rollbackWrite(JNIEnv* env, jclass, jlong jHandle
         return;
     }
     ISC_STATUS_ARRAY status;
+    dropPrepared(h);
     if (isc_rollback_transaction(status, &h->writeTr)) {
         throwJava(env, "rollbackWrite: " + fbErrorText(status));
         return;
@@ -476,9 +624,8 @@ Java_com_vvvdroid_app_CatalogDb_rollbackWrite(JNIEnv* env, jclass, jlong jHandle
 }
 
 // executeUpdate(handle, sql, params, types) -> int[3] {inserts, updates,
-// deletes}. The statement runs on the write transaction; the counts come
-// from isc_info_sql_records (parsed with isc_vax_integer, the canonical
-// info-buffer decoder — items are <token><2-byte length><value>).
+// deletes}. Prepares, binds, executes and drops in one call — fine for
+// one-shot DML; the scanner uses prepareUpdate/executePrepared for rows.
 JNIEXPORT jintArray JNICALL
 Java_com_vvvdroid_app_CatalogDb_executeUpdate(JNIEnv* env, jclass, jlong jHandle,
                                              jstring jSql, jobjectArray jParams,
@@ -495,10 +642,6 @@ Java_com_vvvdroid_app_CatalogDb_executeUpdate(JNIEnv* env, jclass, jlong jHandle
 
     const char* sql = env->GetStringUTFChars(jSql, nullptr);
     const char* types = env->GetStringUTFChars(jTypes, nullptr);
-    const jsize paramCount =
-        jParams != nullptr ? env->GetArrayLength(jParams) : 0;
-    const size_t typeCount = types != nullptr ? std::strlen(types) : 0;
-
     ISC_STATUS_ARRAY status;
     isc_stmt_handle stmt = 0;
 
@@ -507,29 +650,18 @@ Java_com_vvvdroid_app_CatalogDb_executeUpdate(JNIEnv* env, jclass, jlong jHandle
     XSQLDA* sqlda = static_cast<XSQLDA*>(malloc(XSQLDA_LENGTH(1)));
     sqlda->sqln = 1;
     sqlda->version = 1;
-    short boundParams = 0;
+    short bound = 0;
+    std::string error;
 
-    auto releaseParams = [&]() {
-        if (sqlda == nullptr) return;
-        for (short i = 0; i < boundParams; ++i) {
-            free(sqlda->sqlvar[i].sqldata);
-            free(sqlda->sqlvar[i].sqlind);
-        }
+    auto fail = [&](const std::string& msg) {
+        freeBoundParams(sqlda, bound);
         free(sqlda);
-        sqlda = nullptr;
-    };
-    auto releaseAll = [&]() {
-        releaseParams();
         if (stmt != 0) {
             ISC_STATUS_ARRAY ignored;
             isc_dsql_free_statement(ignored, &stmt, DSQL_drop);
-            stmt = 0;
         }
-    };
-    auto fail = [&](const std::string& msg) {
-        releaseAll();
-        if (sql != nullptr) env->ReleaseStringUTFChars(jSql, sql);
-        if (types != nullptr) env->ReleaseStringUTFChars(jTypes, types);
+        env->ReleaseStringUTFChars(jSql, sql);
+        env->ReleaseStringUTFChars(jTypes, types);
         throwJava(env, "executeUpdate: " + msg);
     };
 
@@ -539,7 +671,6 @@ Java_com_vvvdroid_app_CatalogDb_executeUpdate(JNIEnv* env, jclass, jlong jHandle
         fail(fbErrorText(status));
         return nullptr;
     }
-
     if (isc_dsql_describe_bind(status, &stmt, 3, sqlda)) {
         fail(fbErrorText(status));
         return nullptr;
@@ -547,7 +678,6 @@ Java_com_vvvdroid_app_CatalogDb_executeUpdate(JNIEnv* env, jclass, jlong jHandle
     if (sqlda->sqld > sqlda->sqln) {
         const int params = sqlda->sqld;
         free(sqlda);
-        boundParams = 0; // buffers below boundCols were never allocated
         sqlda = static_cast<XSQLDA*>(malloc(XSQLDA_LENGTH(params)));
         sqlda->sqln = params;
         sqlda->version = 1;
@@ -556,104 +686,144 @@ Java_com_vvvdroid_app_CatalogDb_executeUpdate(JNIEnv* env, jclass, jlong jHandle
             return nullptr;
         }
     }
-    const short params = sqlda->sqld;
-    if (params != paramCount || typeCount != static_cast<size_t>(paramCount)) {
-        fail("statement expects " + std::to_string(params) +
-             " parameters, got " + std::to_string(paramCount) +
-             " values / " + std::to_string(typeCount) + " types");
+    if (!bindParams(env, sqlda, jParams, types, &bound, &error)) {
+        fail(error);
         return nullptr;
     }
-
-    for (short i = 0; i < params; ++i) {
-        XSQLVAR& var = sqlda->sqlvar[i];
-        const char type = types[i];
-        var.sqldata = nullptr;
-        var.sqlind = static_cast<short*>(malloc(sizeof(short)));
-        *var.sqlind = 0;
-        ++boundParams;
-
-        jstring js = static_cast<jstring>(env->GetObjectArrayElement(jParams, i));
-        const char* s = (js != nullptr) ? env->GetStringUTFChars(js, nullptr) : "";
-
-        if (type == 'n') {
-            var.sqltype = SQL_VARYING + 1;
-            var.sqldata = static_cast<char*>(calloc(1, 2));
-            *var.sqlind = -1;
-        } else if (type == 'i') {
-            const long long v = std::strtoll(s, nullptr, 10);
-            var.sqltype = SQL_INT64 + 1;
-            var.sqllen = sizeof(ISC_INT64);
-            var.sqldata = static_cast<char*>(malloc(sizeof(ISC_INT64)));
-            std::memcpy(var.sqldata, &v, sizeof(v));
-        } else if (type == 't') {
-            struct tm t = {};
-            int y = 1900, mo = 1, d = 1, hh = 0, mi = 0, ss = 0;
-            if (std::sscanf(s, "%d-%d-%d %d:%d:%d", &y, &mo, &d, &hh, &mi, &ss) < 3) {
-                if (js != nullptr) env->ReleaseStringUTFChars(js, s);
-                fail("bad timestamp parameter: \"" + std::string(s) + "\"");
-                return nullptr;
-            }
-            t.tm_year = y - 1900; t.tm_mon = mo - 1; t.tm_mday = d;
-            t.tm_hour = hh; t.tm_min = mi; t.tm_sec = ss;
-            ISC_TIMESTAMP ts;
-            // Field-mapping conversion (days/microseconds since epoch
-            // anchors), no timezone involved: the value round-trips with
-            // the text CASTs used everywhere else.
-            isc_encode_timestamp(&t, &ts);
-            var.sqltype = SQL_TIMESTAMP + 1;
-            var.sqllen = sizeof(ISC_TIMESTAMP);
-            var.sqldata = static_cast<char*>(malloc(sizeof(ISC_TIMESTAMP)));
-            std::memcpy(var.sqldata, &ts, sizeof(ts));
-        } else if (type == 's') {
-            const size_t len = std::strlen(s);
-            var.sqltype = SQL_VARYING + 1;
-            var.sqldata = static_cast<char*>(malloc(len + 2));
-            var.sqldata[0] = static_cast<char>(len & 0xFF);
-            var.sqldata[1] = static_cast<char>((len >> 8) & 0xFF);
-            std::memcpy(var.sqldata + 2, s, len);
-        } else {
-            if (js != nullptr) env->ReleaseStringUTFChars(js, s);
-            fail(std::string("unknown parameter type '") + type + "'");
-            return nullptr;
-        }
-
-        if (js != nullptr) env->ReleaseStringUTFChars(js, s);
-    }
-
     if (isc_dsql_execute(status, &h->writeTr, &stmt, 3, sqlda)) {
         fail(fbErrorText(status));
         return nullptr;
     }
-
-    int inserted = 0, updated = 0, deleted = 0;
-    const char request[] = {isc_info_sql_records};
-    char info[64];
-    if (isc_dsql_sql_info(status, &stmt, sizeof(request), request,
-                          sizeof(info), info)) {
-        fail(fbErrorText(status));
+    int counts[3];
+    const bool counted = statementCounts(stmt, counts);
+    freeBoundParams(sqlda, bound);
+    free(sqlda);
+    if (stmt != 0) {
+        ISC_STATUS_ARRAY ignored;
+        isc_dsql_free_statement(ignored, &stmt, DSQL_drop);
+    }
+    env->ReleaseStringUTFChars(jSql, sql);
+    env->ReleaseStringUTFChars(jTypes, types);
+    if (!counted) {
+        throwJava(env, "executeUpdate: counts unavailable");
         return nullptr;
     }
-    if ((static_cast<unsigned char>(info[0]) == isc_info_sql_records)) {
-        const int cluster = isc_vax_integer(info + 1, 2);
-        int i = 3;
-        const int end = 3 + cluster;
-        while (i + 3 <= end && i + 3 < static_cast<int>(sizeof(info))) {
-            const int token = static_cast<unsigned char>(info[i]);
-            if (token == isc_info_end) break;
-            const int len = isc_vax_integer(info + i + 1, 2);
-            const int value = (len >= 4) ? isc_vax_integer(info + i + 3, 4) : 0;
-            if (token == isc_info_req_insert_count) inserted = value;
-            else if (token == isc_info_req_update_count) updated = value;
-            else if (token == isc_info_req_delete_count) deleted = value;
-            i += 3 + len;
+
+    jintArray out = env->NewIntArray(3);
+    env->SetIntArrayRegion(out, 0, 3, counts);
+    return out;
+}
+
+// prepareUpdate(handle, sql, types) -> statement index. Prepares the
+// statement once on the write transaction; the scanner re-executes it with
+// executePrepared for every row (no per-row prepare/describe). Statements
+// are freed automatically on commit, rollback and close.
+JNIEXPORT jint JNICALL
+Java_com_vvvdroid_app_CatalogDb_prepareUpdate(JNIEnv* env, jclass, jlong jHandle,
+                                              jstring jSql, jstring jTypes) {
+    auto* h = reinterpret_cast<CatalogHandle*>(static_cast<intptr_t>(jHandle));
+    if (h == nullptr || h->db == 0) {
+        throwJava(env, "catalog not open");
+        return -1;
+    }
+    if (h->writeTr == 0) {
+        throwJava(env, "prepareUpdate: no write transaction");
+        return -1;
+    }
+
+    const char* sql = env->GetStringUTFChars(jSql, nullptr);
+    const char* types = env->GetStringUTFChars(jTypes, nullptr);
+    ISC_STATUS_ARRAY status;
+    isc_stmt_handle stmt = 0;
+    XSQLDA* sqlda = static_cast<XSQLDA*>(malloc(XSQLDA_LENGTH(1)));
+    sqlda->sqln = 1;
+    sqlda->version = 1;
+
+    auto fail = [&](const std::string& msg) {
+        free(sqlda);
+        if (stmt != 0) {
+            ISC_STATUS_ARRAY ignored;
+            isc_dsql_free_statement(ignored, &stmt, DSQL_drop);
+        }
+        env->ReleaseStringUTFChars(jSql, sql);
+        env->ReleaseStringUTFChars(jTypes, types);
+        throwJava(env, "prepareUpdate: " + msg);
+    };
+
+    if (isc_dsql_allocate_statement(status, &h->db, &stmt) ||
+        isc_dsql_prepare(status, &h->writeTr, &stmt, 0,
+                         const_cast<char*>(sql), 3, sqlda)) {
+        fail(fbErrorText(status));
+        return -1;
+    }
+    if (isc_dsql_describe_bind(status, &stmt, 3, sqlda)) {
+        fail(fbErrorText(status));
+        return -1;
+    }
+    if (sqlda->sqld > sqlda->sqln) {
+        const int params = sqlda->sqld;
+        free(sqlda);
+        sqlda = static_cast<XSQLDA*>(malloc(XSQLDA_LENGTH(params)));
+        sqlda->sqln = params;
+        sqlda->version = 1;
+        if (isc_dsql_describe_bind(status, &stmt, 3, sqlda)) {
+            fail(fbErrorText(status));
+            return -1;
         }
     }
 
-    releaseAll();
+    CatalogHandle::Prepared prepared;
+    prepared.stmt = stmt;
+    prepared.sqlda = sqlda;
+    prepared.types = (types != nullptr) ? types : "";
+    h->prepared.push_back(prepared);
+
     env->ReleaseStringUTFChars(jSql, sql);
     env->ReleaseStringUTFChars(jTypes, types);
+    return static_cast<jint>(h->prepared.size() - 1);
+}
 
-    jint counts[3] = {inserted, updated, deleted};
+// executePrepared(handle, statement, params) -> int[3] counts; binds fresh
+// parameter values into the stored input descriptor and executes.
+JNIEXPORT jintArray JNICALL
+Java_com_vvvdroid_app_CatalogDb_executePrepared(JNIEnv* env, jclass, jlong jHandle,
+                                                jint jStatement, jobjectArray jParams) {
+    auto* h = reinterpret_cast<CatalogHandle*>(static_cast<intptr_t>(jHandle));
+    if (h == nullptr || h->db == 0) {
+        throwJava(env, "catalog not open");
+        return nullptr;
+    }
+    if (h->writeTr == 0) {
+        throwJava(env, "executePrepared: no write transaction");
+        return nullptr;
+    }
+    if (jStatement < 0 || jStatement >= static_cast<jint>(h->prepared.size())) {
+        throwJava(env, "executePrepared: no such statement");
+        return nullptr;
+    }
+    CatalogHandle::Prepared& p = h->prepared[jStatement];
+
+    short bound = 0;
+    std::string error;
+    if (!bindParams(env, p.sqlda, jParams, p.types.c_str(), &bound, &error)) {
+        freeBoundParams(p.sqlda, bound);
+        throwJava(env, "executePrepared: " + error);
+        return nullptr;
+    }
+    ISC_STATUS_ARRAY status;
+    if (isc_dsql_execute(status, &h->writeTr, &p.stmt, 3, p.sqlda)) {
+        freeBoundParams(p.sqlda, bound);
+        throwJava(env, "executePrepared: " + fbErrorText(status));
+        return nullptr;
+    }
+    int counts[3];
+    const bool counted = statementCounts(p.stmt, counts);
+    freeBoundParams(p.sqlda, bound);
+    if (!counted) {
+        throwJava(env, "executePrepared: counts unavailable");
+        return nullptr;
+    }
+
     jintArray out = env->NewIntArray(3);
     env->SetIntArrayRegion(out, 0, 3, counts);
     return out;
@@ -757,6 +927,7 @@ Java_com_vvvdroid_app_CatalogDb_closeCatalog(JNIEnv* env, jclass, jlong jHandle)
         __android_log_print(ANDROID_LOG_ERROR, "VVVdroid", "write rollback: %s",
                             fbErrorText(status).c_str());
     }
+    dropPrepared(h);
     if (h->tr != 0 && isc_rollback_transaction(status, &h->tr) != 0) {
         // Detach still performs transaction cleanup; report the rollback
         // failure but do not lose the database handle because of it.

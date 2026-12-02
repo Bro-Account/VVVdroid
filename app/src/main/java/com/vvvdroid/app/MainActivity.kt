@@ -98,6 +98,9 @@ class MainActivity : ComponentActivity() {
                 autoMode = intent?.getStringExtra(EXTRA_MODE) ?: MODE_AUTO,
                 autoSearch = intent?.getStringExtra(EXTRA_SEARCH),
                 autoProbe = intent?.getStringExtra(EXTRA_SCAN_PROBE),
+                autoScanFolder = intent?.getStringExtra(EXTRA_SCAN_FOLDER),
+                autoScanCatalog = intent?.getStringExtra(EXTRA_SCAN_CATALOG),
+                autoScanName = intent?.getStringExtra(EXTRA_SCAN_NAME),
                 viewUri = pendingView?.uri,
                 viewEventId = pendingView?.id ?: -1L,
                 onViewConsumed = { id ->
@@ -127,6 +130,11 @@ class MainActivity : ComponentActivity() {
         const val EXTRA_COPY_DELAY_MS = "vvv.copyDelayMs"
         // Debug-only cataloging bridge probe (0.8-dev round); see runScanProbe.
         const val EXTRA_SCAN_PROBE = "vvv.scanProbe"
+        // Debug-only scan-engine exerciser (0.8-dev round); scans a folder
+        // into a private copy of the catalog named by vvv.scanCatalog.
+        const val EXTRA_SCAN_FOLDER = "vvv.scanFolder"
+        const val EXTRA_SCAN_CATALOG = "vvv.scanCatalog"
+        const val EXTRA_SCAN_NAME = "vvv.scanName"
         const val MODE_AUTO = "auto"
         const val MODE_COPY = "copy"
         const val MODE_INPLACE = "inplace"
@@ -264,7 +272,7 @@ private fun debugCopyDelayMs(activity: Activity): Long {
 
 /** Copies the Firebird runtime assets (conf, msg, tzdata) from the AAR to a
  *  private dir and points the FIREBIRD env var there (done once at startup). */
-private fun ensureFirebirdHome(context: Context): String {
+internal fun ensureFirebirdHome(context: Context): String {
     val dst = File(context.filesDir, "firebird")
     if (!dst.exists()) {
         dst.mkdirs()
@@ -1047,6 +1055,9 @@ private fun App(
     autoMode: String,
     autoSearch: String? = null,
     autoProbe: String? = null,
+    autoScanFolder: String? = null,
+    autoScanCatalog: String? = null,
+    autoScanName: String? = null,
     viewUri: Uri? = null,
     viewEventId: Long = -1L,
     onViewConsumed: (Long) -> Unit = {},
@@ -1721,6 +1732,21 @@ private fun App(
             (activity.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
         if (!debuggable) return@LaunchedEffect
         withContext(CatalogDb.dispatcher) { runScanProbe(activity, source) }
+    }
+
+    // Debug-only scan-engine exerciser (0.8-dev round): scans a folder into a
+    // private copy of a catalog, then verifies the result read-only. Release
+    // builds ignore the extras.
+    LaunchedEffect(autoScanFolder) {
+        val folder = autoScanFolder?.takeIf { it.isNotBlank() } ?: return@LaunchedEffect
+        val catalog = autoScanCatalog?.takeIf { it.isNotBlank() } ?: return@LaunchedEffect
+        val debuggable =
+            (activity.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
+        if (!debuggable) return@LaunchedEffect
+        val name = autoScanName?.takeIf { it.isNotBlank() } ?: File(folder).name
+        withContext(CatalogDb.dispatcher) {
+            CatalogScanner.debugCatalogVolumeIntoCopy(activity, catalog, folder, name)
+        }
     }
 
     // Folder contents of the current screen, loaded off the UI thread. The
