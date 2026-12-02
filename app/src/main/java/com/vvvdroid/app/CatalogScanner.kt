@@ -898,6 +898,96 @@ object CatalogScanner {
         return value
     }
 
+    /**
+     * Debug-only benchmark (0.8-dev round): scans a folder into a private
+     * copy of a catalog three ways, logging files/sec for each —
+     * 1. the folder as-is on shared storage (the realistic case),
+     * 2. the same tree re-scanned unchanged (the update no-op path), and
+     * 3. the tree copied into app-internal storage (isolating the FUSE
+     *    overhead; the pure copy time is logged as the I/O baseline).
+     * The catalog copy and the internal tree are deleted afterwards; the
+     * source catalog and the original folder are never modified. Must run
+     * on [CatalogDb.dispatcher].
+     */
+    fun debugBenchmark(activity: Activity, sourceCatalogPath: String, folderPath: String) {
+        val source = File(sourceCatalogPath)
+        if (!source.isFile) {
+            Log.e("VVVdroid", "bench: source not found: $sourceCatalogPath")
+            return
+        }
+        val root = File(folderPath)
+        if (!root.isDirectory) {
+            Log.e("VVVdroid", "bench: not a folder: $folderPath")
+            return
+        }
+        val fbHome = try {
+            ensureFirebirdHome(activity)
+        } catch (e: Throwable) {
+            Log.e("VVVdroid", "bench: ${e.message}")
+            return
+        }
+        var fileCount = 0
+        var folderCount = 0
+        root.walkTopDown().forEach { f ->
+            if (f.isFile) fileCount++ else folderCount++
+        }
+        folderCount-- // the root itself
+
+        val md5Before = md5Of(source)
+        val copy = File(activity.filesDir, "bench.vvv")
+        if (copy.exists()) copy.delete()
+        source.copyTo(copy)
+        val internal = File(activity.filesDir, "bench-tree")
+        internal.deleteRecursively()
+
+        try {
+            var t = System.currentTimeMillis()
+            val fuse = catalogVolume(fbHome, copy.absolutePath, folderPath, "Bench-fuse")
+            logRate("bench fuse scan", fileCount, folderCount, t, fuse.addedFiles)
+
+            t = System.currentTimeMillis()
+            val noop = updateVolume(fbHome, copy.absolutePath, fuse.volumeId, folderPath)
+            logRate(
+                "bench fuse no-op update", fileCount, folderCount, t, noop.unchangedFiles,
+                extra = " unchanged=${noop.unchangedFiles}"
+            )
+
+            t = System.currentTimeMillis()
+            if (!root.copyRecursively(internal, overwrite = true)) {
+                Log.e("VVVdroid", "bench: could not copy the tree into app storage")
+                return
+            }
+            logRate("bench internal tree copy", fileCount, folderCount, t, fileCount)
+
+            t = System.currentTimeMillis()
+            val internalScan = catalogVolume(
+                fbHome, copy.absolutePath, internal.absolutePath, "Bench-internal"
+            )
+            logRate("bench internal scan", fileCount, folderCount, t, internalScan.addedFiles)
+        } finally {
+            copy.delete()
+            internal.deleteRecursively()
+        }
+        logSourceUntouched(md5Before, md5Of(source))
+    }
+
+    private fun logRate(
+        label: String,
+        fileCount: Int,
+        folderCount: Int,
+        startedAt: Long,
+        doneFiles: Int,
+        extra: String = "",
+    ) {
+        val ms = (System.currentTimeMillis() - startedAt).coerceAtLeast(1)
+        val perSecond = doneFiles * 1000.0 / ms
+        Log.i(
+            "VVVdroid",
+            "$label: $fileCount files / $folderCount folders in $ms ms " +
+                    "= ${"%.0f".format(perSecond)} files/s$extra"
+        )
+    }
+
     private fun logSourceUntouched(md5Before: String, md5After: String) {
         Log.i(
             "VVVdroid",
