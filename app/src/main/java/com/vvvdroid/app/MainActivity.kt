@@ -590,8 +590,226 @@ private fun volumeSpaceLine(volume: CatalogDb.Volume): String = buildString {
     }
 }
 
-/** Copies [source] to [dest], reporting progress at most every 32 MB. */
-private fun copyWithProgress(
+/** Volume details (long-press on a volume card, phone and tablet): the
+ *  stored facts — including the catalog/update dates — and the re-scan
+ *  entry point, so the dates can be checked before deciding to update. */
+@Composable
+private fun VolumeDetailsDialog(
+    volume: CatalogDb.Volume,
+    onDismiss: () -> Unit,
+    onUpdateVolume: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(volume.name) },
+        text = {
+            Column(
+                modifier = Modifier
+                    .heightIn(max = 420.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                volume.physicalPath?.let { Text("Path: $it") }
+                // One date per line; the label column sizes itself to the
+                // widest label so both timestamps start at the same x.
+                val catalogDate = volume.catalogDate?.takeIf { it.isNotBlank() }
+                val updateDate = volume.lastUpdateDate?.takeIf { it.isNotBlank() }
+                if (catalogDate != null || updateDate != null) {
+                    Row {
+                        Column(Modifier.width(IntrinsicSize.Max)) {
+                            if (catalogDate != null) Text("cataloged")
+                            if (updateDate != null) Text("updated")
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        Column {
+                            if (catalogDate != null) Text(catalogDate)
+                            if (updateDate != null) Text(updateDate)
+                        }
+                    }
+                }
+                val space = volumeSpaceLine(volume)
+                if (space.isNotEmpty()) Text(space)
+                volume.description?.takeIf { it.isNotBlank() }?.let { Text(it) }
+            }
+        },
+        confirmButton = {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                TextButton(onClick = onDismiss) { Text("Close") }
+                TextButton(onClick = onUpdateVolume) { Text("Update volume…") }
+            }
+        },
+    )
+}
+
+/** The safety note every scan confirms: the catalog file is switched
+ *  read-write and updated in place, and a synced copy arriving mid-scan
+ *  aborts the scan instead of interleaving. */
+private const val SCAN_WARNING =
+    "During the scan the catalog is switched to read-write and updated in " +
+            "place — sync tools will transfer the changed file. If another " +
+            "copy of the catalog arrives while scanning (e.g. from the " +
+            "desktop), the scan stops safely without writing."
+
+/** Setup dialog for a scan: a new volume (folder + name) or a re-scan of
+ *  [updateVolume] (folder pre-filled with the stored physical path). The
+ *  folder can be picked with the system tree picker or typed as a path. */
+@Composable
+private fun ScanSetupDialog(
+    updateVolume: CatalogDb.Volume?,
+    folderPath: String,
+    volumeName: String,
+    onFolderPathChange: (String) -> Unit,
+    onVolumeNameChange: (String) -> Unit,
+    onBrowse: () -> Unit,
+    onScan: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(if (updateVolume == null) "Catalog folder…" else "Update volume") },
+        text = {
+            Column(
+                modifier = Modifier
+                    .heightIn(max = 480.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                if (updateVolume == null) {
+                    OutlinedTextField(
+                        value = volumeName,
+                        onValueChange = onVolumeNameChange,
+                        label = { Text("Volume name") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                } else {
+                    Text(
+                        "Re-scans the volume \"${updateVolume.name}\" and records " +
+                                "the differences. Descriptions are kept."
+                    )
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    OutlinedTextField(
+                        value = folderPath,
+                        onValueChange = onFolderPathChange,
+                        label = { Text("Folder to catalog") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f),
+                    )
+                    OutlinedButton(onClick = onBrowse) { Text("Browse…") }
+                }
+                Text(
+                    "The folder is cataloged with its files, sizes and " +
+                            "modification times; symlinks are stored but never followed.",
+                    fontSize = 12.sp,
+                )
+                Text(SCAN_WARNING, fontSize = 12.sp)
+            }
+        },
+        confirmButton = {
+            Button(
+                enabled = folderPath.isNotBlank() &&
+                        (updateVolume != null || volumeName.isNotBlank()),
+                onClick = onScan,
+            ) { Text("Scan") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        },
+    )
+}
+
+/** Full-screen scan progress: the current folder, running counts and
+ *  Cancel (the scan rolls back and the read-only flag is restored). */
+@Composable
+private fun ScanProgressScreen(
+    volumeName: String,
+    currentFolder: String,
+    folders: Int,
+    files: Int,
+    cancelling: Boolean,
+    onCancel: () -> Unit,
+) {
+    Column(
+        modifier = Modifier.fillMaxSize()
+            .windowInsetsPadding(WindowInsets.safeDrawing)
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Text(
+            "Scanning \"$volumeName\"",
+            fontSize = 22.sp,
+            fontWeight = FontWeight.Bold,
+            modifier = Modifier.semantics { heading() },
+        )
+        Text(
+            currentFolder,
+            fontSize = 12.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        if (cancelling) {
+            Text("Cancelling…")
+        } else {
+            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+            Text("$folders folders · $files files", fontSize = 12.sp)
+            OutlinedButton(onClick = onCancel) { Text("Cancel") }
+        }
+    }
+}
+
+/** Scan outcome (success, failure or cancellation) with the way back to
+ *  browsing: the catalog was closed for exclusive access, so it is
+ *  re-opened from here. */
+@Composable
+private fun ScanResultScreen(
+    outcome: String,
+    onReopen: () -> Unit,
+) {
+    Column(
+        modifier = Modifier.fillMaxSize()
+            .windowInsetsPadding(WindowInsets.safeDrawing)
+            .padding(16.dp)
+            .verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Text(
+            "Scan finished",
+            fontSize = 22.sp,
+            fontWeight = FontWeight.Bold,
+            modifier = Modifier.semantics { heading() },
+        )
+        Text(outcome)
+        Button(onClick = onReopen) { Text("Reopen catalog") }
+    }
+}
+
+/** Best-effort translation of an ACTION_OPEN_DOCUMENT_TREE uri into a
+ *  filesystem path (the scan walks with java.io.File). Covers the local
+ *  storage provider's "primary:…"/"XXXX-XXXX:…" tree ids; anything else
+ *  (cloud providers) cannot be walked and returns null. */
+private fun treeUriToPath(uri: Uri): String? = try {
+    val treeId = DocumentsContract.getTreeDocumentId(uri)
+    val separator = treeId.indexOf(':')
+    if (separator <= 0) null
+    else {
+        val volumeId = treeId.substring(0, separator)
+        val relative = treeId.substring(separator + 1)
+        val base = when (volumeId) {
+            "primary", "home" -> "/storage/emulated/0"
+            else -> "/storage/$volumeId"
+        }
+        val path = if (relative.isBlank()) base else "$base/$relative"
+        File(path).takeIf { it.isDirectory }?.absolutePath
+    }
+} catch (_: Throwable) {
+    null
+}
+
+/** Copies [source] to [dest], reporting progress at most every 32 MB. */private fun copyWithProgress(
     source: File,
     dest: File,
     onProgress: (copied: Long, total: Long) -> Unit,
@@ -684,7 +902,9 @@ private fun TabletCatalogLayout(
     onSearch: () -> Unit,
     onClose: () -> Unit,
     onSettings: () -> Unit,
+    onCatalogFolder: () -> Unit,
     onVolume: (CatalogDb.Volume) -> Unit,
+    onVolumeUpdate: (CatalogDb.Volume) -> Unit,
     onPath: (Int) -> Unit,
     onUp: () -> Unit,
     onEntry: (CatalogDb.Entry) -> Unit,
@@ -751,6 +971,13 @@ private fun TabletCatalogLayout(
                     expanded = menuOpen,
                     onDismissRequest = { menuOpen = false },
                 ) {
+                    DropdownMenuItem(
+                        text = { Text("Catalog folder…") },
+                        onClick = {
+                            menuOpen = false
+                            onCatalogFolder()
+                        },
+                    )
                     DropdownMenuItem(
                         text = { Text("Status") },
                         onClick = {
@@ -1013,44 +1240,15 @@ private fun TabletCatalogLayout(
         )
     }
 
-    // Long-press details for a master-pane volume card: the same information
-    // the phone volume screen shows (dates, space snapshot, description).
+    // Long-press details for a master-pane volume card, with the re-scan
+    // entry point (the dates above the button inform the decision).
     volumeInfo?.let { volume ->
-        AlertDialog(
-            onDismissRequest = { volumeInfo = null },
-            title = { Text(volume.name) },
-            text = {
-                Column(
-                    modifier = Modifier
-                        .heightIn(max = 420.dp)
-                        .verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    volume.physicalPath?.let { Text("Path: $it") }
-                    // One date per line; the label column sizes to the widest
-                    // label so both timestamps start at the same x position.
-                    val catalogDate = volume.catalogDate?.takeIf { it.isNotBlank() }
-                    val updateDate = volume.lastUpdateDate?.takeIf { it.isNotBlank() }
-                    if (catalogDate != null || updateDate != null) {
-                        Row {
-                            Column(Modifier.width(IntrinsicSize.Max)) {
-                                if (catalogDate != null) Text("cataloged")
-                                if (updateDate != null) Text("updated")
-                            }
-                            Spacer(Modifier.width(8.dp))
-                            Column {
-                                if (catalogDate != null) Text(catalogDate)
-                                if (updateDate != null) Text(updateDate)
-                            }
-                        }
-                    }
-                    val space = volumeSpaceLine(volume)
-                    if (space.isNotEmpty()) Text(space)
-                    volume.description?.takeIf { it.isNotBlank() }?.let { Text(it) }
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = { volumeInfo = null }) { Text("Close") }
+        VolumeDetailsDialog(
+            volume = volume,
+            onDismiss = { volumeInfo = null },
+            onUpdateVolume = {
+                volumeInfo = null
+                onVolumeUpdate(volume)
             },
         )
     }
@@ -1121,6 +1319,26 @@ private fun App(
     }
     var fileInfo by remember { mutableStateOf<CatalogDb.Entry?>(null) }
     var fileAudio by remember { mutableStateOf<CatalogDb.AudioMetadata?>(null) }
+
+    // cataloging state: the setup dialog, the running scan (a full-screen
+    // level with progress + cancel) and its outcome screen. The open
+    // catalog is closed while scanning (the read-write flip needs
+    // exclusive access) and re-opened from the outcome screen.
+    var scanDialogOpen by remember { mutableStateOf(false) }
+    // null = catalog a new volume; non-null = re-scan that volume
+    var scanUpdateVolume by remember { mutableStateOf<CatalogDb.Volume?>(null) }
+    var scanFolderPath by remember { mutableStateOf("") }
+    var scanVolumeName by remember { mutableStateOf("") }
+    var scanRunning by remember { mutableStateOf(false) }
+    var scanCancelling by remember { mutableStateOf(false) }
+    var scanCurrentFolder by remember { mutableStateOf("") }
+    var scanFolders by remember { mutableStateOf(0) }
+    var scanFiles by remember { mutableStateOf(0) }
+    var scanOutcome by remember { mutableStateOf<String?>(null) }
+    var scanCatalogPath by remember { mutableStateOf("") }
+    // phone volume screen long-press details
+    var phoneVolumeInfo by remember { mutableStateOf<CatalogDb.Volume?>(null) }
+    val scanCancelFlag = remember { java.util.concurrent.atomic.AtomicBoolean(false) }
 
     // search state: [searchOpen] shows the search screen, [searchQuery] is the
     // term whose results are on screen
@@ -1605,6 +1823,111 @@ private fun App(
         rwPromptPath = path
     }
 
+    // ---- cataloging (0.8-dev round) -------------------------------------
+
+    val pickScanFolder = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocumentTree()
+    ) { uri ->
+        if (uri != null) {
+            val resolved = treeUriToPath(uri)
+            if (resolved != null) {
+                scanFolderPath = resolved
+            } else {
+                scanDialogOpen = false
+                status = "The picked folder could not be resolved to a storage " +
+                        "path; type the path instead."
+            }
+        }
+    }
+
+    fun openScanDialogForNew() {
+        scanUpdateVolume = null
+        scanFolderPath = ""
+        scanVolumeName = ""
+        scanDialogOpen = true
+    }
+
+    fun openScanDialogForUpdate(volume: CatalogDb.Volume) {
+        scanUpdateVolume = volume
+        scanFolderPath = volume.physicalPath.orEmpty()
+        scanVolumeName = volume.name
+        scanDialogOpen = true
+    }
+
+    fun reopenAfterScan() {
+        scanOutcome = null
+        val path = scanCatalogPath
+        if (path.isNotBlank()) startOpen(path, MainActivity.MODE_AUTO)
+    }
+
+    fun startScan() {
+        val targetVolume = scanUpdateVolume
+        val folder = scanFolderPath.trim()
+        val name = scanVolumeName.trim()
+        val catalogPath = dbPath
+        scanDialogOpen = false
+        if (folder.isBlank()) return
+        if (targetVolume == null && name.isBlank()) return
+        if (openCopyPath != null) {
+            scanOutcome = "This catalog is a temporary private copy — open the " +
+                    "original catalog file to scan into it."
+            return
+        }
+        scanCancelFlag.set(false)
+        scanCatalogPath = catalogPath
+        closeOpen() // the read-write flip needs exclusive access
+        scanRunning = true
+        scanCancelling = false
+        scanCurrentFolder = folder
+        scanFolders = 0
+        scanFiles = 0
+        status = "Scanning \"${targetVolume?.name ?: name}\"…"
+        scope.launch {
+            val outcome = try {
+                val fbHome = ensureFirebirdHome(activity)
+                withContext(CatalogDb.dispatcher) {
+                    val progress: (String, Int, Int) -> Unit = { path, folders, files ->
+                        activity.runOnUiThread {
+                            scanCurrentFolder = path
+                            scanFolders = folders
+                            scanFiles = files
+                        }
+                    }
+                    if (targetVolume == null) {
+                        val r = CatalogScanner.catalogVolume(
+                            fbHome, catalogPath, folder, name,
+                            isCancelled = { scanCancelFlag.get() },
+                            onProgress = progress,
+                        )
+                        "Added ${r.addedFiles} files in ${r.addedFolders} folders " +
+                                "to the new volume \"${r.volumeName}\"."
+                    } else {
+                        val r = CatalogScanner.updateVolume(
+                            fbHome, catalogPath, targetVolume.id, folder,
+                            isCancelled = { scanCancelFlag.get() },
+                            onProgress = progress,
+                        )
+                        "Volume \"${targetVolume.name}\": added ${r.addedFiles} files " +
+                                "(${r.addedFolders} folders), updated ${r.updatedFiles}, " +
+                                "deleted ${r.deletedFiles} files (${r.deletedFolders} " +
+                                "folders), ${r.unchangedFiles} unchanged."
+                    }
+                }
+            } catch (e: CatalogScanner.ScanCancelledException) {
+                "Scan cancelled — nothing was written."
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                "Scan failed: ${e.message}"
+            }
+            activity.runOnUiThread {
+                scanRunning = false
+                scanCancelling = false
+                scanOutcome = outcome
+            }
+        }
+    }
+
     /** Asks before copying a provider stream: a big catalog must not quietly
      *  fill app storage, and the user should know the view is a snapshot. */
     fun requestStreamCopy(uri: Uri) {
@@ -1866,6 +2189,18 @@ private fun App(
         }
     }
 
+    // A running scan owns the screen: Back cancels it (rollback, read-only
+    // flag restored) instead of leaving the level; the outcome screen
+    // re-opens the catalog on Back.
+    BackHandler(enabled = scanRunning || scanOutcome != null) {
+        if (scanRunning) {
+            scanCancelFlag.set(true)
+            scanCancelling = true
+        } else {
+            reopenAfterScan()
+        }
+    }
+
     BackHandler(enabled = settingsOpen || crumbs.isNotEmpty() || searchOpen) {
         when {
             settingsOpen -> settingsOpen = false
@@ -1891,7 +2226,24 @@ private fun App(
                     maxWidth < 720.dp -> 260.dp
                     else -> 320.dp
                 }
-                if (settingsOpen) {
+                if (scanRunning) {
+                    ScanProgressScreen(
+                        volumeName = scanUpdateVolume?.name ?: scanVolumeName,
+                        currentFolder = scanCurrentFolder,
+                        folders = scanFolders,
+                        files = scanFiles,
+                        cancelling = scanCancelling,
+                        onCancel = {
+                            scanCancelFlag.set(true)
+                            scanCancelling = true
+                        },
+                    )
+                } else if (scanOutcome != null) {
+                    ScanResultScreen(
+                        outcome = scanOutcome.orEmpty(),
+                        onReopen = { reopenAfterScan() },
+                    )
+                } else if (settingsOpen) {
                 Column(
                     modifier = Modifier.fillMaxSize()
                         .windowInsetsPadding(WindowInsets.safeDrawing)
@@ -1954,7 +2306,9 @@ private fun App(
                         status = "Catalog closed."
                     },
                     onSettings = { settingsOpen = true },
+                    onCatalogFolder = { openScanDialogForNew() },
                     onVolume = { openVolume(it) },
+                    onVolumeUpdate = { openScanDialogForUpdate(it) },
                     onPath = { index -> crumbs = crumbs.take(index + 1) },
                     onUp = { crumbs = crumbs.dropLast(1) },
                     onEntry = { entry ->
@@ -2231,6 +2585,13 @@ private fun App(
                                     onDismissRequest = { volumeMenuOpen = false },
                                 ) {
                                     DropdownMenuItem(
+                                        text = { Text("Catalog folder…") },
+                                        onClick = {
+                                            volumeMenuOpen = false
+                                            openScanDialogForNew()
+                                        },
+                                    )
+                                    DropdownMenuItem(
                                         text = { Text("Settings") },
                                         onClick = {
                                             volumeMenuOpen = false
@@ -2262,9 +2623,11 @@ private fun App(
                         ) {
                             items(volumes) { v ->
                                 Card(
-                                    modifier = Modifier.fillMaxWidth().clickable {
-                                        openVolume(v)
-                                    }
+                                    modifier = Modifier.fillMaxWidth().combinedClickable(
+                                        onClick = { openVolume(v) },
+                                        onLongClickLabel = "Volume details",
+                                        onLongClick = { phoneVolumeInfo = v },
+                                    ),
                                 ) {
                                     Column(Modifier.padding(12.dp)) {
                                         Text(v.name, fontWeight = FontWeight.Bold)
@@ -2591,6 +2954,32 @@ private fun App(
                     confirmButton = {
                         TextButton(onClick = { fileInfo = null }) { Text("Close") }
                     },
+                )
+            }
+
+            // phone volume card long-press details, with the re-scan entry
+            phoneVolumeInfo?.let { v ->
+                VolumeDetailsDialog(
+                    volume = v,
+                    onDismiss = { phoneVolumeInfo = null },
+                    onUpdateVolume = {
+                        phoneVolumeInfo = null
+                        openScanDialogForUpdate(v)
+                    },
+                )
+            }
+
+            // cataloging setup: new volume or re-scan, with the tree picker
+            if (scanDialogOpen) {
+                ScanSetupDialog(
+                    updateVolume = scanUpdateVolume,
+                    folderPath = scanFolderPath,
+                    volumeName = scanVolumeName,
+                    onFolderPathChange = { scanFolderPath = it },
+                    onVolumeNameChange = { scanVolumeName = it },
+                    onBrowse = { pickScanFolder.launch(null) },
+                    onScan = { startScan() },
+                    onDismiss = { scanDialogOpen = false },
                 )
             }
             }

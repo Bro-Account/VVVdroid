@@ -170,17 +170,32 @@ object CatalogScanner {
         val updateMode: Boolean get() = updateFileStmt != null
     }
 
+    /** Android-only exclusions: folders no app may ever list, so scanning
+     *  them would store misleading "empty folder" rows. Everything else is
+     *  cataloged exactly like on the desktop (recycle bins included). */
+    private val EXCLUDED_CHILDREN = setOf("data", "obb")
+
+    private fun isExcludedChild(parent: File, child: File): Boolean =
+        parent.name == "Android" && child.name in EXCLUDED_CHILDREN
+
     /**
      * Attaches the catalog in read-write mode (the RO→RW flip), runs
      * [block] inside one write transaction, commits, and restores the
      * read-only flag — on success, on failure and on cancellation alike.
      * Must run on [CatalogDb.dispatcher]; nothing else may be attached.
+     *
+     * Before committing, the catalog path is verified to still resolve to
+     * the same file it did at attach time: a sync agent replacing the file
+     * mid-scan (desktop copy arrived) would otherwise silently discard the
+     * scan's writes — or worse, interleave with them. On mismatch the scan
+     * is rolled back and reported.
      */
     private inline fun <T> withWritableCatalog(
         fbHome: String,
         catalogPath: String,
         block: (handle: Long) -> T,
     ): T {
+        val identity = fileIdentity(catalogPath)
         var result: T? = null
         var failure: Throwable? = null
         val handle = CatalogDb.openCatalog(catalogPath, fbHome, CatalogDb.ATTACH_READ_WRITE)
@@ -189,6 +204,12 @@ object CatalogScanner {
             CatalogDb.beginWrite(handle)
             try {
                 result = block(handle)
+                if (identity != null && fileIdentity(catalogPath) != identity) {
+                    throw IllegalStateException(
+                        "the catalog file was replaced while scanning (a sync " +
+                                "copy arrived?); nothing was written — reopen it and try again"
+                    )
+                }
                 CatalogDb.commitWrite(handle)
             } catch (e: Throwable) {
                 try { CatalogDb.rollbackWrite(handle) } catch (_: Throwable) { }
@@ -210,6 +231,16 @@ object CatalogScanner {
         }
         failure?.let { throw it }
         return result!!
+    }
+
+    /** Device + inode of a path, or null when unavailable. Our own writes
+     *  keep the inode, so a mismatch means the file was replaced. */
+    private fun fileIdentity(path: String): Pair<Long, Long>? = try {
+        val dev = java.nio.file.Files.getAttribute(java.nio.file.Paths.get(path), "unix:dev") as Long
+        val ino = java.nio.file.Files.getAttribute(java.nio.file.Paths.get(path), "unix:ino") as Long
+        dev to ino
+    } catch (_: Throwable) {
+        null
     }
 
     /**
@@ -433,6 +464,11 @@ object CatalogScanner {
 
         for (sub in subfolders) {
             if (ctx.isCancelled()) throw ScanCancelledException()
+            if (isExcludedChild(folder, sub.dir)) {
+                // Android/data and Android/obb cannot be listed by any app;
+                // cataloging them would store a misleading "empty" row
+                continue
+            }
             val entry = sub.entry
             if (entry == null) {
                 // brand-new folder: PATHS row + its own FILES row, then its
