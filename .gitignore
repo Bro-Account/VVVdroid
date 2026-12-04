@@ -35,6 +35,8 @@ test/
 
 # Catalog files are data, never source
 *.vvv
+# ...except the shipped empty-catalog template (app asset, notes §3.2)
+!app/src/main/assets/empty-catalog.vvv
 
 # Local working material (notes, screenshots, exports); never publish
 /local/
