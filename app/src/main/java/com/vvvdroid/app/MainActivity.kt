@@ -175,6 +175,10 @@ private const val MAX_RECENT_CATALOGS = 5
 private const val RECENT_PREFS = "recent_catalogs"
 private const val SETTINGS_PREFS = "settings"
 
+/** App asset holding the pristine empty schema-25 catalog (see
+ *  CatalogScanner's class doc and local notes §3.2 for its provenance). */
+private const val EMPTY_CATALOG_ASSET = "empty-catalog.vvv"
+
 private fun loadRecent(prefs: SharedPreferences): List<RecentCatalog> {
     val raw = prefs.getString("entries", "[]").orEmpty()
     return try {
@@ -681,6 +685,24 @@ private const val SCAN_WARNING =
             "copy of the catalog arrives while scanning (e.g. from the " +
             "desktop), the scan stops safely without writing."
 
+/** Composed inside a dialog's content slot, this hooks the dialog
+ *  window's own back dispatcher (the activity's never sees a key
+ *  addressed to the focused dialog window). Standard Android behavior:
+ *  the first Back hides the open keyboard, only the second closes the
+ *  dialog. [anyFieldFocused] is the keyboard proxy — the IME is up
+ *  exactly while a text field holds focus; with no field focused, Back
+ *  falls through to the dialog's own dismiss handling. */
+@Composable
+private fun DialogBackHidesKeyboard(anyFieldFocused: Boolean, onConsumed: () -> Unit) {
+    val keyboard = LocalSoftwareKeyboardController.current
+    val focusManager = LocalFocusManager.current
+    BackHandler(enabled = anyFieldFocused) {
+        keyboard?.hide()
+        focusManager.clearFocus()
+        onConsumed()
+    }
+}
+
 /** Setup dialog for a scan: a new volume (folder + name) or a re-scan of
  *  [updateVolume] (folder pre-filled with the stored physical path). The
  *  folder can be browsed in-app (see [FolderPickerDialog]) or typed as a
@@ -701,25 +723,13 @@ private fun ScanSetupDialog(
     // is up exactly while one of the fields holds focus.
     var nameFocused by remember { mutableStateOf(false) }
     var folderFocused by remember { mutableStateOf(false) }
-    val keyboard = LocalSoftwareKeyboardController.current
-    val focusManager = LocalFocusManager.current
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(if (updateVolume == null) "Catalog folder…" else "Update volume") },
         text = {
-            // Composed inside the dialog window, this BackHandler hooks the
-            // dialog's own back dispatcher (the activity's never sees a key
-            // addressed to the focused dialog window). Standard Android
-            // behavior: the first Back hides the open keyboard, only the
-            // second closes the dialog. Focus state is the keyboard proxy
-            // (the IME is up exactly while a field holds focus); with no
-            // field focused, Back falls through to the dialog's own
-            // dismiss handling.
-            BackHandler(enabled = nameFocused || folderFocused) {
+            DialogBackHidesKeyboard(nameFocused || folderFocused) {
                 nameFocused = false
                 folderFocused = false
-                keyboard?.hide()
-                focusManager.clearFocus()
             }
             Column(
                 modifier = Modifier
@@ -860,6 +870,84 @@ private fun FolderPickerDialog(
                 enabled = current != "/",
                 onClick = { current = File(current).parent ?: "/" },
             ) { Text("Up") }
+        },
+    )
+}
+
+/** Setup dialog for creating a new catalog: an empty schema-25 catalog is
+ *  copied from the app asset into the chosen folder, then opened. The
+ *  desktop creates catalogs the same way — restore of an empty template —
+ *  so the result is structurally identical to a desktop-made file, with
+ *  the read-only flag set the way VVV 2.0 catalogs are stored. */
+@Composable
+private fun CatalogCreateDialog(
+    catalogName: String,
+    folderPath: String,
+    folderError: String?,
+    onCatalogNameChange: (String) -> Unit,
+    onFolderPathChange: (String) -> Unit,
+    onBrowse: () -> Unit,
+    onCreate: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var nameFocused by remember { mutableStateOf(false) }
+    var folderFocused by remember { mutableStateOf(false) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("New catalog") },
+        text = {
+            DialogBackHidesKeyboard(nameFocused || folderFocused) {
+                nameFocused = false
+                folderFocused = false
+            }
+            Column(
+                modifier = Modifier
+                    .heightIn(max = 480.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                OutlinedTextField(
+                    value = catalogName,
+                    onValueChange = onCatalogNameChange,
+                    label = { Text("Catalog name") },
+                    singleLine = true,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .onFocusChanged { nameFocused = it.isFocused },
+                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    OutlinedTextField(
+                        value = folderPath,
+                        onValueChange = onFolderPathChange,
+                        label = { Text("Folder") },
+                        singleLine = true,
+                        isError = folderError != null,
+                        supportingText = { folderError?.let { Text(it) } },
+                        modifier = Modifier
+                            .weight(1f)
+                            .onFocusChanged { folderFocused = it.isFocused },
+                    )
+                    OutlinedButton(onClick = onBrowse) { Text("Browse…") }
+                }
+                Text(
+                    "Creates an empty catalog there (the .vvv ending is added " +
+                            "if missing). After it opens, use ⋮ → Catalog folder… " +
+                            "to scan its first volume.",
+                    fontSize = 12.sp,
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                enabled = catalogName.isNotBlank(),
+                onClick = onCreate,
+            ) { Text("Create") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
         },
     )
 }
@@ -1470,6 +1558,17 @@ private fun App(
     // phone volume screen ⋮ → Catalog status dialog (the tablet layout has
     // its own statusOpen)
     var phoneStatusOpen by remember { mutableStateOf(false) }
+    // new-catalog setup dialog and its own in-app folder-chooser instance
+    // (the scan chooser keeps its own path)
+    var createDialogOpen by remember { mutableStateOf(false) }
+    var createCatalogName by remember { mutableStateOf("") }
+    var createFolderPath by remember {
+        mutableStateOf(
+            File(Environment.getExternalStorageDirectory(), "Download").absolutePath
+        )
+    }
+    var createFolderError by remember { mutableStateOf<String?>(null) }
+    var createBrowseOpen by remember { mutableStateOf(false) }
     val scanCancelFlag = remember { java.util.concurrent.atomic.AtomicBoolean(false) }
 
     // search state: [searchOpen] shows the search screen, [searchQuery] is the
@@ -2077,6 +2176,56 @@ private fun App(
         }
     }
 
+    /** Copies the empty schema-25 catalog from the app assets into the
+     *  chosen folder and opens it — the same artifact the desktop's
+     *  "New catalog" produces (restore of the empty template, upgraded
+     *  through the official script chain; see local notes §3.2). The
+     *  copy keeps the read-only flag, so the catalog opens without the
+     *  read-write prompt and the first scan flips it exactly like any
+     *  desktop-made catalog. */
+    fun createCatalog() {
+        val folder = createFolderPath.trim()
+        val rawName = createCatalogName.trim()
+        if (rawName.isBlank()) return
+        if (rawName.any { it == '/' || it == '\\' }) {
+            createFolderError = "The catalog name must not contain \"/\"."
+            return
+        }
+        if (!File(folder).isDirectory) {
+            createFolderError = "No folder at this path: $folder"
+            return
+        }
+        val name = if (rawName.endsWith(".vvv", ignoreCase = true)) rawName else "$rawName.vvv"
+        val target = File(folder, name)
+        if (target.exists()) {
+            createFolderError = "A file named \"$name\" already exists there."
+            return
+        }
+        createFolderError = null
+        createDialogOpen = false
+        status = "Creating ${target.name}…"
+        scope.launch {
+            try {
+                withContext(CatalogDb.dispatcher) {
+                    activity.assets.open(EMPTY_CATALOG_ASSET).use { input ->
+                        target.outputStream().use { output -> input.copyTo(output) }
+                    }
+                }
+                activity.runOnUiThread {
+                    dbPath = target.absolutePath
+                    startOpen(target.absolutePath, MainActivity.MODE_AUTO)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                target.delete()
+                activity.runOnUiThread {
+                    status = "Catalog creation failed: ${e.message}"
+                }
+            }
+        }
+    }
+
     /** Asks before copying a provider stream: a big catalog must not quietly
      *  fill app storage, and the user should know the view is a snapshot. */
     fun requestStreamCopy(uri: Uri) {
@@ -2580,6 +2729,11 @@ private fun App(
                                 onClick = { startOpen(dbPath.trim(), MainActivity.MODE_AUTO) },
                             ) { Text("Open") }
                         }
+
+                        TextButton(
+                            enabled = !copying && !opening,
+                            onClick = { createDialogOpen = true },
+                        ) { Text("New catalog…") }
 
                         if (opening) {
                             LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
@@ -3198,6 +3352,34 @@ private fun App(
                         scanBrowseOpen = false
                     },
                     onDismiss = { scanBrowseOpen = false },
+                )
+            }
+
+            // new-catalog setup, with its own folder-chooser instance
+            if (createDialogOpen) {
+                CatalogCreateDialog(
+                    catalogName = createCatalogName,
+                    folderPath = createFolderPath,
+                    folderError = createFolderError,
+                    onCatalogNameChange = { createCatalogName = it },
+                    onFolderPathChange = {
+                        createFolderPath = it
+                        createFolderError = null
+                    },
+                    onBrowse = { createBrowseOpen = true },
+                    onCreate = { createCatalog() },
+                    onDismiss = { createDialogOpen = false },
+                )
+            }
+            if (createBrowseOpen) {
+                FolderPickerDialog(
+                    startPath = createFolderPath,
+                    onPick = { path ->
+                        createFolderPath = path
+                        createFolderError = null
+                        createBrowseOpen = false
+                    },
+                    onDismiss = { createBrowseOpen = false },
                 )
             }
             }
