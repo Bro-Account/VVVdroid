@@ -33,6 +33,13 @@ import java.time.format.DateTimeFormatter
  *   added, size or mtime changes beyond 10 seconds update the row, missing
  *   entries are deleted through the catalog's own
  *   SP_DELETE_PHYSICAL_FILE/FOLDER procedures, descriptions stay put;
+ * - audio files (by TagLib's extension list, the desktop's gate) can
+ *   carry a FILES_AUDIO_METADATA row with whatever tags the platform
+ *   extractors find, stored exactly like the desktop's
+ *   fb_files_audio_metadata.cpp (empty/zero fields NULL, quotes
+ *   doubled, 100/500-char caps); an update re-reads changed files,
+ *   keeps the rows of unchanged ones and drops rows whose tags
+ *   vanished — all behind the caller's audio-metadata switch;
  * - index statistics are refreshed through SP_SET_STATISTICS_TABLE when
  *   the catalog has that procedure, and the header's read-only flag is
  *   restored afterwards whatever happened.
@@ -146,6 +153,7 @@ object CatalogScanner {
         val pathId: Long?,
         val storedSize: Long?,
         val storedTime: LocalDateTime?,
+        val hasAudioMetadata: Boolean,
     ) {
         var stillThere = false
     }
@@ -163,6 +171,9 @@ object CatalogScanner {
         val counters: Counters,
         val isCancelled: () -> Boolean,
         val onProgress: (String, Int, Int) -> Unit,
+        /** The optional audio-metadata switch (the desktop's
+         *  CatalogAudioMetadata setting). */
+        val audioMetadata: Boolean = false,
         val updateFileStmt: Int? = null,
         val deleteFileStmt: Int? = null,
         val deleteFolderStmt: Int? = null,
@@ -254,6 +265,7 @@ object CatalogScanner {
         catalogPath: String,
         folderPath: String,
         volumeName: String,
+        withAudioMetadata: Boolean = true,
         isCancelled: () -> Boolean = { false },
         onProgress: (folder: String, folders: Int, files: Int) -> Unit = { _, _, _ -> },
     ): ScanResult {
@@ -306,6 +318,7 @@ object CatalogScanner {
                 counters = Counters(),
                 isCancelled = isCancelled,
                 onProgress = onProgress,
+                audioMetadata = withAudioMetadata,
             )
             walk(ctx, root, rootId, updateMode = false)
             refreshStatistics(handle, PHYSICAL_STATISTICS_TABLES)
@@ -326,6 +339,7 @@ object CatalogScanner {
         catalogPath: String,
         volumeId: Long,
         folderPath: String,
+        withAudioMetadata: Boolean = true,
         isCancelled: () -> Boolean = { false },
         onProgress: (folder: String, folders: Int, files: Int) -> Unit = { _, _, _ -> },
     ): UpdateResult {
@@ -372,6 +386,7 @@ object CatalogScanner {
                 counters = Counters(),
                 isCancelled = isCancelled,
                 onProgress = onProgress,
+                audioMetadata = withAudioMetadata,
                 updateFileStmt = CatalogDb.prepareUpdate(
                     handle,
                     "UPDATE FILES SET FILE_DATETIME = ?, FILE_SIZE = ? WHERE FILE_ID = ?",
@@ -436,7 +451,14 @@ object CatalogScanner {
             val entry = existing?.get(child.name)
             if (entry == null) {
                 ctx.counters.files++
-                insertFileRow(ctx, child, folderId)
+                val fileId = insertFileRow(ctx, child, folderId)
+                if (ctx.audioMetadata &&
+                    AudioMetadataReader.isAudioExtension(extensionOf(child))
+                ) {
+                    AudioMetadataReader.read(child.path)?.let {
+                        insertAudioMetadata(ctx.handle, fileId, it)
+                    }
+                }
             } else {
                 // whatever kind of row is stored under this name, the disk
                 // now holds a file here: diff it (desktop parity)
@@ -446,6 +468,9 @@ object CatalogScanner {
                 val changed = (entry.storedSize != null && entry.storedSize != newSize) ||
                         (entry.storedTime != null &&
                                 Duration.between(entry.storedTime, fresh).abs() > MTIME_TOLERANCE)
+                val metadataUpdated = ctx.audioMetadata &&
+                        AudioMetadataReader.isAudioExtension(extensionOf(child)) &&
+                        updateAudioMetadata(ctx.handle, child, entry, changed)
                 if (changed) {
                     CatalogDb.executePrepared(
                         ctx.handle, ctx.updateFileStmt!!,
@@ -455,6 +480,10 @@ object CatalogScanner {
                             entry.fileId.toString(),
                         ),
                     )
+                    ctx.counters.updated++
+                } else if (metadataUpdated) {
+                    // the desktop counts a metadata-only refresh as an
+                    // updated file
                     ctx.counters.updated++
                 } else {
                     ctx.counters.unchanged++
@@ -536,12 +565,13 @@ object CatalogScanner {
         }
     }
 
-    private fun insertFileRow(ctx: WalkContext, child: File, folderId: Long) {
+    private fun insertFileRow(ctx: WalkContext, child: File, folderId: Long): Long {
         val isLink = Files.isSymbolicLink(child.toPath())
+        val fileId = ctx.files.get()
         CatalogDb.executePrepared(
             ctx.handle, ctx.fileStmt,
             arrayOf(
-                ctx.files.get().toString(),
+                fileId.toString(),
                 formatTime(child.lastModified()),
                 child.name,
                 extensionOf(child),
@@ -549,16 +579,20 @@ object CatalogScanner {
                 folderId.toString(),
             ),
         )
+        return fileId
     }
 
     /** All rows stored under one folder, keyed by name (desktop:
-     *  ReadFolderFilesFromDB). Folder rows carry their own PATHS id. */
+     *  ReadFolderFilesFromDB, including the FILES_AUDIO_METADATA join the
+     *  update diff needs). Folder rows carry their own PATHS id. */
     private fun loadFolderMap(handle: Long, folderId: Long): MutableMap<String, ExistingEntry> {
         val rows = CatalogDb.queryHandle(
             handle,
-            "SELECT CAST(FILE_ID AS VARCHAR(20)), CAST(FILE_NAME AS VARCHAR(1000)), " +
-                    "CAST(FILE_DATETIME AS VARCHAR(32)), CAST(FILE_SIZE AS VARCHAR(20)), " +
-                    "CAST(PATH_FILE_ID AS VARCHAR(20)) FROM FILES WHERE PATH_ID = $folderId"
+            "SELECT CAST(F.FILE_ID AS VARCHAR(20)), CAST(F.FILE_NAME AS VARCHAR(1000)), " +
+                    "CAST(F.FILE_DATETIME AS VARCHAR(32)), CAST(F.FILE_SIZE AS VARCHAR(20)), " +
+                    "CAST(F.PATH_FILE_ID AS VARCHAR(20)), CAST(M.FILE_ID AS VARCHAR(20)) " +
+                    "FROM FILES F LEFT JOIN FILES_AUDIO_METADATA M ON M.FILE_ID = F.FILE_ID " +
+                    "WHERE F.PATH_ID = $folderId"
         )
         val map = HashMap<String, ExistingEntry>(rows.size * 2)
         for (row in rows) {
@@ -569,9 +603,77 @@ object CatalogScanner {
                 pathId = pathId,
                 storedSize = row[3]?.toLongOrNull(),
                 storedTime = parseStoredTime(row[2]),
+                hasAudioMetadata = row[5] != null,
             )
         }
         return map
+    }
+
+    /** The desktop stores FILES_AUDIO_METADATA as per-row literal SQL
+     *  (fb_files_audio_metadata.cpp): empty strings and zeros become NULL,
+     *  strings are clipped to the column width and single quotes doubled.
+     *  Mirrored verbatim; the extraction cost dwarfs the parse cost. */
+    private fun metadataString(value: String?): String =
+        if (value.isNullOrEmpty()) "NULL" else "'" + value.replace("'", "''") + "'"
+
+    private fun metadataLong(value: Int?): String =
+        if (value == null || value == 0) "NULL" else value.toString()
+
+    private fun insertAudioMetadata(handle: Long, fileId: Long, tags: AudioTags) {
+        CatalogDb.executeUpdate(
+            handle,
+            "INSERT INTO FILES_AUDIO_METADATA (FILE_ID, TRACK_TITLE, TRACK_ARTIST, " +
+                    "TRACK_ALBUM, TRACK_YEAR, TRACK_COMMENT, TRACK_NUMBER, TRACK_GENRE, " +
+                    "TRACK_BITRATE, TRACK_SAMPLE_RATE, TRACK_CHANNELS, TRACK_LENGTH) " +
+                    "VALUES ($fileId, " +
+                    metadataString(tags.title?.take(100)) + ", " +
+                    metadataString(tags.artist?.take(100)) + ", " +
+                    metadataString(tags.album?.take(100)) + ", " +
+                    metadataLong(tags.year) + ", " +
+                    metadataString(tags.comment?.take(500)) + ", " +
+                    metadataLong(tags.number) + ", " +
+                    metadataString(tags.genre?.take(100)) + ", " +
+                    metadataLong(tags.bitrate) + ", " +
+                    metadataLong(tags.sampleRate) + ", " +
+                    metadataLong(tags.channels) + ", " +
+                    metadataLong(tags.lengthSeconds) + ")",
+            arrayOf<String?>(),
+            "",
+        )
+    }
+
+    private fun deleteAudioMetadata(handle: Long, fileId: Long) {
+        CatalogDb.executeUpdate(
+            handle,
+            "DELETE FROM FILES_AUDIO_METADATA WHERE FILE_ID = $fileId",
+            arrayOf<String?>(),
+            "",
+        )
+    }
+
+    /** Desktop CCatalogVolumeFunctions::UpdateAudioMetadata: an unchanged
+     *  file with a row needs no disk access; a changed file is re-read and
+     *  its row replaced; a file whose tags vanished loses its row. A
+     *  metadata-only refresh counts as an updated file. */
+    private fun updateAudioMetadata(
+        handle: Long,
+        file: File,
+        entry: ExistingEntry,
+        fileChanged: Boolean,
+    ): Boolean {
+        if (entry.hasAudioMetadata && !fileChanged) return false
+        val tags = AudioMetadataReader.read(file.path)
+        if (tags != null) {
+            if (entry.hasAudioMetadata) deleteAudioMetadata(handle, entry.fileId)
+            insertAudioMetadata(handle, entry.fileId, tags)
+            return true
+        }
+        // Tags may have been removed from a previously cataloged file.
+        if (entry.hasAudioMetadata) {
+            deleteAudioMetadata(handle, entry.fileId)
+            return true
+        }
+        return false
     }
 
     private fun insertVolumeRow(

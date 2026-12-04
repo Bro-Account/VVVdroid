@@ -22,6 +22,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.edit
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
@@ -172,6 +173,7 @@ private data class RecentCatalog(
 
 private const val MAX_RECENT_CATALOGS = 5
 private const val RECENT_PREFS = "recent_catalogs"
+private const val SETTINGS_PREFS = "settings"
 
 private fun loadRecent(prefs: SharedPreferences): List<RecentCatalog> {
     val raw = prefs.getString("entries", "[]").orEmpty()
@@ -1479,11 +1481,21 @@ private fun App(
     var searchLoading by remember { mutableStateOf(false) }
     var searchHitInfo by remember { mutableStateOf<CatalogDb.SearchHit?>(null) }
 
-    // Application settings are a full-screen level, like search. The folder
-    // size option persists across launches and is on by default (desktop
-    // parity); turning it off is the escape hatch for very large trees.
+    // Application settings are a full-screen level, like search. The
+    // toggles persist in SharedPreferences (survive app restarts, not just
+    // recomposition): folder sizes are on by default, and audio-metadata
+    // scanning is on by default too — the desktop's CatalogAudioMetadata
+    // config default.
     var settingsOpen by rememberSaveable { mutableStateOf(false) }
-    var showFolderSizes by rememberSaveable { mutableStateOf(true) }
+    val settingsPrefs = remember {
+        activity.getSharedPreferences(SETTINGS_PREFS, Context.MODE_PRIVATE)
+    }
+    var showFolderSizes by rememberSaveable {
+        mutableStateOf(settingsPrefs.getBoolean("folderSizes", true))
+    }
+    var scanAudioMetadata by rememberSaveable {
+        mutableStateOf(settingsPrefs.getBoolean("scanAudioMetadata", true))
+    }
     var volumeMenuOpen by remember { mutableStateOf(false) }
 
     val focusManager = LocalFocusManager.current
@@ -2031,6 +2043,7 @@ private fun App(
                     if (targetVolume == null) {
                         val r = CatalogScanner.catalogVolume(
                             fbHome, catalogPath, folder, name,
+                            withAudioMetadata = scanAudioMetadata,
                             isCancelled = { scanCancelFlag.get() },
                             onProgress = progress,
                         )
@@ -2039,6 +2052,7 @@ private fun App(
                     } else {
                         val r = CatalogScanner.updateVolume(
                             fbHome, catalogPath, targetVolume.id, folder,
+                            withAudioMetadata = scanAudioMetadata,
                             isCancelled = { scanCancelFlag.get() },
                             onProgress = progress,
                         )
@@ -2417,8 +2431,45 @@ private fun App(
                                 checked = showFolderSizes,
                                 onCheckedChange = { enabled ->
                                     showFolderSizes = enabled
+                                    settingsPrefs.edit {
+                                        putBoolean("folderSizes", enabled)
+                                    }
                                     entriesCache.clear()
                                     entries = emptyList()
+                                },
+                            )
+                        }
+                    }
+
+                    Text("Scanning", fontWeight = FontWeight.SemiBold)
+                    Card(modifier = Modifier.fillMaxWidth()) {
+                        Row(
+                            modifier = Modifier.padding(16.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    "Catalog audio metadata",
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                                Text(
+                                    "While scanning, read tags and audio properties " +
+                                            "(artist, album, title, bitrate, sample rate, " +
+                                            "channels, length) for audio files, like the " +
+                                            "desktop app. Adds a moment per audio file.",
+                                    fontSize = 12.sp,
+                                )
+                            }
+                            Switch(
+                                modifier = Modifier.semantics {
+                                    contentDescription = "Catalog audio metadata"
+                                },
+                                checked = scanAudioMetadata,
+                                onCheckedChange = { enabled ->
+                                    scanAudioMetadata = enabled
+                                    settingsPrefs.edit {
+                                        putBoolean("scanAudioMetadata", enabled)
+                                    }
                                 },
                             )
                         }
