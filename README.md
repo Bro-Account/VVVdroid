@@ -3,9 +3,10 @@
 [![android-build](https://github.com/Bro-Account/VVVdroid/actions/workflows/android.yml/badge.svg)](https://github.com/Bro-Account/VVVdroid/actions/workflows/android.yml)
 [![release](https://github.com/Bro-Account/VVVdroid/actions/workflows/release.yml/badge.svg)](https://github.com/Bro-Account/VVVdroid/actions/workflows/release.yml)
 
-Read-only Android viewer for VVV 2.0 catalogs (`.vvv`, Firebird 5 ODS 13),
-companion to the desktop app
-[eVVVolved](https://github.com/Bro-Account/eVVVolved).
+Android app for VVV 2.0 catalogs (`.vvv`, Firebird 5 ODS 13) — browse
+and search them wherever they are stored, catalog Android folders into
+them, and create new catalogs entirely on the device. Companion to the
+desktop app [eVVVolved](https://github.com/Bro-Account/eVVVolved).
 
 <p align="center">
   <img src="docs/screenshot-volumes.jpg" alt="VVVdroid volume overview with search and options" width="320">
@@ -28,13 +29,28 @@ companion to the desktop app
   its header page carries the persistent read-only flag (`hdr_read_only`),
   which is the storage format of VVV 2.0. VVVdroid reads that flag straight
   from the file *before* attaching (page 0, offset 42, bit `0x20`), opens
-  flagged catalogs in place, and never modifies them (measured: identical
-  MD5 and mtime after open + queries; writes are refused by the engine).
+  flagged catalogs in place, and never modifies them outside of an explicitly
+  started scan (measured: identical MD5 and mtime after open + queries;
+  writes are refused by the engine). A scan flips the flag for its single
+  write transaction and restores it afterwards — success, failure or
+  cancellation alike.
 - **Read-write catalogs** (older conversions, or a catalog left unflagged)
   are not opened in place by default: a dialog offers a private copy in app
   storage (original untouched) or an explicit "open in place anyway".
   Private copies live only for the session: closing the catalog deletes the
   copy, and an unclean exit is cleaned up on the next start.
+- **Catalogs folders** with the desktop's exact semantics: one write
+  transaction per scan, generator-backed ids, the ±10 s mtime diff for
+  updates, deletes through the catalog's own stored procedures,
+  descriptions kept. Audio files can carry their tags (optional via
+  Settings, like the desktop). The folder comes from the in-app browser
+  (the system tree picker refuses built-in folders such as Download) or a
+  typed path; a synced copy replacing the catalog file mid-scan aborts
+  safely without writing.
+- **Creates new catalogs** on the device: a pristine empty catalog ships
+  with the app; "New catalog…" copies it to the chosen folder, opens it
+  and it is ready for its first volume — structurally identical to a
+  desktop-created file.
 - Browses one hierarchy level per screen (volumes → folders → files, like
   KeePassDroid): no desktop-style tree, system back returns one level.
 - On wide screens (600dp and up) a persistent two-pane layout shows the
@@ -58,13 +74,20 @@ them once.
 
 ## Status
 
+The current development round (0.8, staged for release) adds the write
+side: a folder scan catalogs Android storage into a new volume, or
+re-scans an existing one recording added, changed and gone files;
+audio tags are stored optionally during scans (Settings); "New
+catalog…" creates an empty catalog on the device; and the folder
+browser is built in, with every folder selectable — including the ones
+the system tree picker refuses.
+
 Version 0.7 opens catalogs in place or as a private copy, browses volumes,
 folders and files, shows file info and stored audio tags, searches file names
 across all volumes, and supports file-manager hand-offs, recent catalogs,
 storage-access controls and display settings. Wide screens (600dp and up) get
 a persistent two-pane tablet layout with volume navigation beside the folder
-contents. Cataloging Android storage into a volume is planned for a future
-release.
+contents.
 
 Folder listings come from the `PATHS` tree (`VOLUME_ID` + `FATHER_ID`) and
 the files attached to that path (`FILES.PATH_ID`); a folder's own `FILES`
