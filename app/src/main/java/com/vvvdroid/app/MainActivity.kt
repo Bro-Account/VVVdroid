@@ -42,6 +42,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -791,48 +792,75 @@ private fun ScanSetupDialog(
     )
 }
 
-/** In-app folder chooser for the scan setup. The system tree picker
- *  refuses built-in folders such as Download and the storage root, but
- *  the scan reads plain paths, so a directory listing covers everything
- *  the app can catalog. `Android/data` and `Android/obb` are hidden just
- *  as the scan walk skips them: no app can list them, so offering them
- *  would only promise an "empty" scan. */
+/** In-app folder chooser for the scan and create dialogs. The system
+ *  tree picker refuses built-in folders such as Download and the storage
+ *  root, but the scan reads plain paths, so a directory listing covers
+ *  everything the app can catalog. `Android/data` and `Android/obb` are
+ *  hidden just as the scan walk skips them. The mount layers around the
+ *  user's storage (/storage, /storage/emulated) cannot be listed by any
+ *  app, so the picker has a synthetic volumes level as its ceiling:
+ *  leaving the storage root lands there, internal storage appears by its
+ *  conventional name, SD-card roots are one tap away, and Up from any
+ *  typed path outside the volumes climbs back — no dead ends. */
 @Composable
 private fun FolderPickerDialog(
     startPath: String,
     onPick: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
+    val primaryRoot = remember {
+        Environment.getExternalStorageDirectory()?.absolutePath ?: "/storage/emulated/0"
+    }
     // A partially typed path still points somewhere useful: open at its
     // deepest existing ancestor. Blank or relative input, and any probe
     // that would collapse all the way to the filesystem root, instead
     // opens at the primary storage root — the meaningful starting point
     // for a scan.
     var current by remember {
-        val root = Environment.getExternalStorageDirectory()?.absolutePath
-            ?: "/storage/emulated/0"
         var probe = File(startPath.trim())
         while (probe.absolutePath != "/" && !probe.isDirectory) {
             probe = probe.parentFile ?: File("/")
         }
         val initial = when {
-            startPath.trim().isBlank() -> root
+            startPath.trim().isBlank() -> primaryRoot
             probe.isDirectory && probe.absolutePath != "/" -> probe.absolutePath
-            else -> root
+            else -> primaryRoot
         }
         mutableStateOf(initial)
     }
+    val context = LocalContext.current
+    val volumesLevel = current == "/storage"
     val exists = File(current).isDirectory
-    val dirs = remember(current, exists) {
-        if (!exists) {
+    // A null listing means the folder cannot be read at all (the mount
+    // layers are permission-walled for app uids) — different from having
+    // no subfolders, and not a place to point a scan at: the engine
+    // would store a misleading "empty" volume.
+    val listing = if (exists && !volumesLevel) {
+        File(current).listFiles { f -> f.isDirectory }
+    } else null
+    val readable = volumesLevel || listing != null
+    val rows: List<Pair<String, String>> = remember(current, exists, readable) {
+        if (!exists || !readable) {
             emptyList()
+        } else if (volumesLevel) {
+            // The volumes level is synthetic: no app uid may list /storage,
+            // so the primary root appears by its conventional name and the
+            // additional volumes (SD cards) come from the per-volume app
+            // dirs Android exposes to this package.
+            listOf("Internal storage" to primaryRoot) +
+                    context.getExternalFilesDirs(null)
+                        .mapNotNull { it?.absolutePath }
+                        .filterNot { it.startsWith(primaryRoot) }
+                        .mapNotNull { dir ->
+                            val root = dir.substringBefore("/Android")
+                            if (root.isNotEmpty()) File(root).name to root else null
+                        }
         } else {
             val insideAndroid = File(current).name.equals("Android", ignoreCase = true)
-            File(current)
-                .listFiles { f -> f.isDirectory }
-                .orEmpty()
+            listing.orEmpty()
                 .filterNot { insideAndroid && (it.name == "data" || it.name == "obb") }
                 .sortedBy { it.name.lowercase() }
+                .map { it.name to it.absolutePath }
         }
     }
     AlertDialog(
@@ -848,27 +876,40 @@ private fun FolderPickerDialog(
                 Text(current, fontSize = 12.sp)
                 when {
                     !exists -> Text("This folder no longer exists.")
-                    dirs.isEmpty() -> Text("No subfolders.")
-                    else -> dirs.forEach { d ->
+                    !readable -> Text("This folder can't be listed.")
+                    rows.isEmpty() -> Text("No subfolders.")
+                    else -> rows.forEach { (label, path) ->
                         Text(
-                            d.name,
+                            label,
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clickable { current = d.absolutePath },
+                                .clickable { current = path },
                         )
                     }
                 }
             }
         },
         confirmButton = {
-            Button(enabled = exists, onClick = { onPick(current) }) {
-                Text("Use this folder")
-            }
+            Button(
+                // the volumes level is for navigation only — pointing a
+                // scan at the mount layer itself is meaningless
+                enabled = exists && readable && !volumesLevel,
+                onClick = { onPick(current) },
+            ) { Text("Use this folder") }
         },
         dismissButton = {
             TextButton(
-                enabled = current != "/",
-                onClick = { current = File(current).parent ?: "/" },
+                // /storage is the picker's ceiling: everything below it
+                // stays reachable, and the unlistable mount layer between
+                // it and the user's storage is never entered. "/" is only
+                // ever a pass-through for typed paths that live outside
+                // the volumes, so Up there also returns here.
+                enabled = !volumesLevel,
+                onClick = {
+                    current =
+                        if (current == primaryRoot || current == "/") "/storage"
+                        else File(current).parent ?: "/storage"
+                },
             ) { Text("Up") }
         },
     )
