@@ -30,8 +30,9 @@ Screenshot_*
 !app/src/main/res/drawable-nodpi/ic_launcher_foreground.png
 !app/src/main/assets/licenses/vvv-icon-256.png
 
-# Local test data: real catalog excerpts, never published
-test/
+# Local test data: real catalog excerpts, never published (root folder only -
+# app/src/test holds the unit tests)
+/test/
 
 # Catalog files are data, never source
 *.vvv
