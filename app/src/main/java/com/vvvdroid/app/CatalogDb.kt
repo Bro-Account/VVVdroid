@@ -543,34 +543,48 @@ object CatalogDb {
     }
 
     /**
-     * All PATHS rows keyed by id. Loaded once per search: 4k paths for the
-     * test catalog, cheap compared to the result query.
+     * Resolves path rows per hit instead of loading every PATHS row: on a
+     * multi-million-file catalog the whole-table map is the search's
+     * biggest allocation and can get the process killed. The cache keeps
+     * each distinct path (and its ancestors) to one primary-key lookup.
      */
-    private fun pathIndex(session: CatalogSession): Map<Long, PathNode> =
-        query(
-            session,
-            "SELECT CAST(PATH_ID AS VARCHAR(20)), CAST(VOLUME_ID AS VARCHAR(20)), " +
-                    "CAST(PATH_NAME AS VARCHAR(1000)), CAST(FATHER_ID AS VARCHAR(20)) " +
-                    "FROM PATHS"
-        ).associate { row ->
-            row[0]!!.toLong() to PathNode(
-                volumeId = row[1]!!.toLong(),
-                name = row[2].orEmpty(),
-                fatherId = row[3]?.toLongOrNull(),
-            )
+    private class PathResolver(private val session: CatalogSession) {
+        private val cache = HashMap<Long, PathNode?>()
+
+        fun node(id: Long): PathNode? {
+            if (cache.containsKey(id)) return cache[id]
+            val found = query(
+                session,
+                "SELECT CAST(PATH_ID AS VARCHAR(20)), CAST(VOLUME_ID AS VARCHAR(20)), " +
+                        "CAST(PATH_NAME AS VARCHAR(1000)), CAST(FATHER_ID AS VARCHAR(20)) " +
+                        "FROM PATHS WHERE PATH_ID = $id"
+            ).firstOrNull()?.let { row ->
+                PathNode(
+                    volumeId = row[1]!!.toLong(),
+                    name = row[2].orEmpty(),
+                    fatherId = row[3]?.toLongOrNull(),
+                )
+            }
+            cache[id] = found
+            return found
         }
 
-    /** "folder / subfolder" for a path id, without the volume root. */
-    private fun folderPath(index: Map<Long, PathNode>, pathId: Long): String {
-        val parts = ArrayDeque<String>()
-        var node = index[pathId]
-        var guard = 0
-        while (node != null && guard++ < 1024) {
-            if (node.name.isNotBlank()) parts.addFirst(node.name)
-            node = node.fatherId?.let(index::get)
+        /** "folder / subfolder" for a path id, without the volume root. */
+        fun folderPath(pathId: Long): String {
+            val parts = ArrayDeque<String>()
+            var node = node(pathId)
+            var guard = 0
+            while (node != null && guard++ < 1024) {
+                if (node.name.isNotBlank()) parts.addFirst(node.name)
+                node = node.fatherId?.let { node(it) }
+            }
+            return parts.joinToString(" / ")
         }
-        return parts.joinToString(" / ")
     }
+
+    /** How the term is matched against the name, like the desktop's
+     *  filename radio box (equal / starts with / contains). */
+    enum class SearchMode { CONTAINS, STARTS_WITH, EXACT }
 
     /** Position of one page's last hit in the search order
      *  (`UPPER(FILE_NAME)`, `FILE_ID`): the next page starts strictly after
@@ -591,12 +605,21 @@ object CatalogDb {
         session: CatalogSession,
         term: String,
         limit: Int = 500,
+        mode: SearchMode = SearchMode.CONTAINS,
         after: SearchKey? = null,
     ): SearchPage {
         requireCurrent(session)
         val needle = term.trim().take(200)
         if (needle.isEmpty()) return SearchPage(emptyList(), null)
         val escaped = needle.replace("'", "''")
+        // All modes compare the engine's UPPER() with the escaped literal;
+        // CONTAINING treats % and _ literally, STARTS WITH and = do so by
+        // nature - no wildcard escaping needed anywhere.
+        val match = when (mode) {
+            SearchMode.CONTAINS -> "UPPER(FILE_NAME) CONTAINING UPPER('$escaped')"
+            SearchMode.STARTS_WITH -> "UPPER(FILE_NAME) STARTING WITH UPPER('$escaped')"
+            SearchMode.EXACT -> "UPPER(FILE_NAME) = UPPER('$escaped')"
+        }
         val afterClause = after?.let {
             val name = it.upperName.replace("'", "''")
             "AND (UPPER(FILE_NAME) > '$name' OR " +
@@ -610,18 +633,18 @@ object CatalogDb {
                     "CAST(FILE_DATETIME AS VARCHAR(32)), FILE_EXT, CAST(PATH_ID AS VARCHAR(20)), " +
                     "UPPER(FILE_NAME) " +
                     "FROM FILES WHERE PATH_FILE_ID IS NULL " +
-                    "AND UPPER(FILE_NAME) CONTAINING UPPER('$escaped') " +
+                    "AND $match " +
                     afterClause +
                     "ORDER BY UPPER(FILE_NAME), FILE_ID"
         )
         if (rows.isEmpty()) return SearchPage(emptyList(), null)
 
-        val paths = pathIndex(session)
+        val paths = PathResolver(session)
         val volumeNames = volumes(session).associate { it.id to it.name }
 
         val hits = rows.map { row ->
             val pathId = row[5]!!.toLong()
-            val node = paths[pathId]
+            val node = paths.node(pathId)
             SearchHit(
                 id = row[0]!!.toLong(),
                 name = row[1].orEmpty(),
@@ -629,7 +652,7 @@ object CatalogDb {
                 date = row[3]?.take(19),
                 ext = row[4]?.takeIf { it.isNotBlank() },
                 volumeName = node?.let { volumeNames[it.volumeId] }.orEmpty(),
-                folderPath = folderPath(paths, pathId),
+                folderPath = paths.folderPath(pathId),
             )
         }
         val next = if (rows.size >= limit) {

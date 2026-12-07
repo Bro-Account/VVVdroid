@@ -1045,15 +1045,6 @@ private fun ScanProgressScreen(
     cancelling: Boolean,
     onCancel: () -> Unit,
 ) {
-    // A scan can run for minutes. When the device sleeps, the whole process
-    // freezes (the scan thread included) and only resumes on wake-up, so the
-    // screen is held on while the progress level is visible. The flag drops
-    // with this screen (outcome, cancel, Back) and never outlives the scan.
-    val view = LocalView.current
-    DisposableEffect(Unit) {
-        view.keepScreenOn = true
-        onDispose { view.keepScreenOn = false }
-    }
     Column(
         modifier = Modifier.fillMaxSize()
             .windowInsetsPadding(WindowInsets.safeDrawing)
@@ -1666,12 +1657,24 @@ private fun App(
     // term whose results are on screen
     var searchText by remember { mutableStateOf("") }
     var searchOpen by remember { mutableStateOf(false) }
+    var searchMode by remember { mutableStateOf(CatalogDb.SearchMode.CONTAINS) }
     var searchQuery by remember { mutableStateOf<String?>(null) }
     var searchHits by remember { mutableStateOf<List<CatalogDb.SearchHit>>(emptyList()) }
     var searchLoading by remember { mutableStateOf(false) }
     // keyset of the next page (null = no more) and the page fetch in flight
     var searchNext by remember { mutableStateOf<CatalogDb.SearchKey?>(null) }
     var searchMoreLoading by remember { mutableStateOf(false) }
+
+    // Long scans and searches keep the display on: when the device sleeps
+    // the whole process is suspended and the work only resumes on wake-up.
+    // One owner for the flag, so a finishing scan can never clear it while
+    // a search still runs.
+    val busyOnScreen = scanRunning || searchLoading || searchMoreLoading
+    val rootView = LocalView.current
+    DisposableEffect(busyOnScreen) {
+        rootView.keepScreenOn = busyOnScreen
+        onDispose { rootView.keepScreenOn = false }
+    }
     var searchHitInfo by remember { mutableStateOf<CatalogDb.SearchHit?>(null) }
 
     // Application settings are a full-screen level, like search. The
@@ -1796,12 +1799,13 @@ private fun App(
         val h = handle ?: return
         val q = searchQuery ?: return
         val after = searchNext ?: return
+        val m = searchMode
         if (searchMoreLoading || searchLoading) return
         searchMoreLoading = true
         scope.launch {
             val page = try {
                 withContext(CatalogDb.dispatcher) {
-                    CatalogDb.search(h, q, SEARCH_LIMIT, after)
+                    CatalogDb.search(h, q, SEARCH_LIMIT, m, after)
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -1811,7 +1815,7 @@ private fun App(
             }
             activity.runOnUiThread {
                 searchMoreLoading = false
-                if (page != null && searchQuery == q && handle == h) {
+                if (page != null && searchQuery == q && searchMode == m && handle == h) {
                     searchHits = searchHits + page.hits
                     searchNext = page.next
                 }
@@ -2621,7 +2625,7 @@ private fun App(
 
     // Search runs off the UI thread; [searchQuery] doubles as the trigger and
     // as the term shown in the results header.
-    LaunchedEffect(handle, searchQuery) {
+    LaunchedEffect(handle, searchQuery, searchMode) {
         val h = handle
         val q = searchQuery
         if (h == null || q == null) {
@@ -2632,8 +2636,9 @@ private fun App(
         searchHits = emptyList()
         searchNext = null
         searchMoreLoading = false
+        val mode = searchMode
         val page = try {
-            withContext(CatalogDb.dispatcher) { CatalogDb.search(h, q, SEARCH_LIMIT) }
+            withContext(CatalogDb.dispatcher) { CatalogDb.search(h, q, SEARCH_LIMIT, mode) }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Throwable) {
@@ -3000,6 +3005,26 @@ private fun App(
                                 enabled = searchText.isNotBlank() && !searchLoading,
                                 onClick = { runSearch() },
                             ) { Text("Search") }
+                        }
+
+                        // Match modes, like the desktop's filename radio box;
+                        // changing one re-runs the current query.
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            CatalogDb.SearchMode.entries.forEach { mode ->
+                                FilterChip(
+                                    selected = searchMode == mode,
+                                    onClick = { searchMode = mode },
+                                    label = {
+                                        Text(
+                                            when (mode) {
+                                                CatalogDb.SearchMode.CONTAINS -> "Contains"
+                                                CatalogDb.SearchMode.STARTS_WITH -> "Starts with"
+                                                CatalogDb.SearchMode.EXACT -> "Exact"
+                                            }
+                                        )
+                                    },
+                                )
+                            }
                         }
 
                         StorageAccessWarning(hasAllFiles, catalogOpen = true)
