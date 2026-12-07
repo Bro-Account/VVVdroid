@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Session copies of user catalogs must never leave the device through a
+     backup: they can be multi-GB and contain private catalog data. They are
+     deleted on close; this only covers copies left by an unclean exit. -->
+<full-backup-content>
+    <exclude domain="file" path="catalogs/" />
+</full-backup-content>

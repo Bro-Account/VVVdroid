@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Android 12+ counterpart of backup_rules.xml: exclude the session copies
+     of user catalogs from cloud backup and device-to-device transfer. -->
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="file" path="catalogs/" />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="file" path="catalogs/" />
+    </device-transfer>
+</data-extraction-rules>

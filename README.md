@@ -39,7 +39,7 @@ desktop app [eVVVolved](https://github.com/Bro-Account/eVVVolved).
   storage (original untouched) or an explicit "open in place anyway".
   Private copies live only for the session: closing the catalog deletes the
   copy, and an unclean exit is cleaned up on the next start.
-- **Catalogs folders** with the desktop's exact semantics: one write
+- **Cataloging folders** with the desktop's exact semantics: one write
   transaction per scan, generator-backed ids, the ±10 s mtime diff for
   updates, deletes through the catalog's own stored procedures,
   descriptions kept. Audio files can carry their tags (optional via

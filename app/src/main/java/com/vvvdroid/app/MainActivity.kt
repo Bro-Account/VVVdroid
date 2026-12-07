@@ -678,6 +678,20 @@ private fun CatalogStatusDialog(
     )
 }
 
+/** Appended to a scan result when folders could not be read: a new scan
+ *  stored them without contents, an update kept their stored rows. */
+private fun unreadableNote(folders: Int, kept: Boolean): String {
+    if (folders <= 0) return ""
+    val plural = if (folders == 1) "folder" else "folders"
+    val pronoun = if (folders == 1) "its" else "their"
+    return if (kept) {
+        "\n\n$folders $plural could not be read; $pronoun stored entries were kept."
+    } else {
+        "\n\n$folders $plural could not be read; $pronoun contents are missing " +
+                "from the catalog."
+    }
+}
+
 /** The safety note every scan confirms: the catalog file is switched
  *  read-write and updated in place, and a synced copy arriving mid-scan
  *  aborts the scan instead of interleaving. */
@@ -771,6 +785,32 @@ private fun ScanSetupDialog(
                             .onFocusChanged { folderFocused = it.isFocused },
                     )
                     OutlinedButton(onClick = onBrowse) { Text("Browse…") }
+                }
+                // A path change is legitimate (drive letters, encrypted
+                // volumes or SD cards get different mount points), so it is
+                // not refused - but the diff then deletes everything the
+                // volume stored that the new folder does not contain.
+                // Canonical paths keep aliases (/sdcard vs /storage/emulated/0)
+                // from looking like a change.
+                val storedPath = updateVolume?.physicalPath?.trim()?.trimEnd('/')
+                val chosenPath = folderPath.trim().trimEnd('/')
+                fun canonical(p: String): String = try {
+                    File(p).canonicalPath.trimEnd('/')
+                } catch (_: Throwable) {
+                    p
+                }
+                val samePath = storedPath != null &&
+                        canonical(storedPath) == canonical(chosenPath)
+                if (updateVolume != null && !storedPath.isNullOrBlank() &&
+                    chosenPath.isNotBlank() && !samePath
+                ) {
+                    Text(
+                        "This folder differs from the volume's stored path " +
+                                "($storedPath). Entries stored in the volume but not " +
+                                "found here will be removed.",
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.error,
+                    )
                 }
                 Text(
                     "The folder is cataloged with its files, sizes and " +
@@ -2123,6 +2163,38 @@ private fun App(
         rwPromptPath = path
     }
 
+    /** Re-flags an unflagged catalog read-only (repair after an interrupted
+     *  scan or a killed process), then re-opens it through the normal path. */
+    fun restoreReadOnlyFlag(path: String) {
+        val fbHome = try {
+            ensureFirebirdHome(activity)
+        } catch (e: Throwable) {
+            status = "Could not restore the read-only flag: ${e.message}"
+            return
+        }
+        status = "Restoring the read-only flag…"
+        scope.launch {
+            val error = try {
+                withContext(CatalogDb.dispatcher) {
+                    CatalogScanner.restoreReadOnlyFlag(fbHome, path)
+                }
+                null
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                e
+            }
+            activity.runOnUiThread {
+                if (error == null) {
+                    status = "Read-only flag restored."
+                    startOpen(path, MainActivity.MODE_AUTO)
+                } else {
+                    status = "Could not restore the read-only flag: ${error.message}"
+                }
+            }
+        }
+    }
+
     // ---- cataloging (0.8-dev round) -------------------------------------
 
     fun openScanDialogForNew() {
@@ -2198,7 +2270,8 @@ private fun App(
                             onProgress = progress,
                         )
                         "Added ${r.addedFiles} files in ${r.addedFolders} folders " +
-                                "to the new volume \"${r.volumeName}\"."
+                                "to the new volume \"${r.volumeName}\"." +
+                                unreadableNote(r.unreadableFolders, kept = false)
                     } else {
                         val r = CatalogScanner.updateVolume(
                             fbHome, catalogPath, targetVolume.id, folder,
@@ -2209,7 +2282,8 @@ private fun App(
                         "Volume \"${targetVolume.name}\": added ${r.addedFiles} files " +
                                 "(${r.addedFolders} folders), updated ${r.updatedFiles}, " +
                                 "deleted ${r.deletedFiles} files (${r.deletedFolders} " +
-                                "folders), ${r.unchangedFiles} unchanged."
+                                "folders), ${r.unchangedFiles} unchanged." +
+                                unreadableNote(r.unreadableFolders, kept = true)
                     }
                 }
             } catch (e: CatalogScanner.ScanCancelledException) {
@@ -3183,15 +3257,26 @@ private fun App(
                     },
                     title = { Text("Catalog is read-write") },
                     text = {
-                        Text(
-                            "This catalog does not carry the read-only flag. Opening it " +
-                                    "in place lets Firebird update the header and " +
-                                    "transaction bookkeeping, which changes the file and " +
-                                    "triggers a full re-sync.\n\n" +
-                                    "A private copy stays in app storage and leaves the " +
-                                    "original untouched (${formatSize(size)} to copy). It " +
-                                    "is deleted when you close the catalog."
-                        )
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(
+                                "This catalog does not carry the read-only flag. Opening it " +
+                                        "in place lets Firebird update the header and " +
+                                        "transaction bookkeeping, which changes the file and " +
+                                        "triggers a full re-sync.\n\n" +
+                                        "A private copy stays in app storage and leaves the " +
+                                        "original untouched (${formatSize(size)} to copy). It " +
+                                        "is deleted when you close the catalog."
+                            )
+                            Text(
+                                "If an interrupted scan or a crash left it read-write, " +
+                                        "the flag can be restored instead:",
+                                fontSize = 12.sp,
+                            )
+                            TextButton(onClick = {
+                                rwPromptPath = null
+                                restoreReadOnlyFlag(promptPath)
+                            }) { Text("Restore the read-only flag") }
+                        }
                     },
                     confirmButton = {
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {

@@ -59,6 +59,7 @@ object CatalogScanner {
         val volumeName: String,
         val addedFolders: Int,
         val addedFiles: Int,
+        val unreadableFolders: Int = 0,
     )
 
     data class UpdateResult(
@@ -69,6 +70,7 @@ object CatalogScanner {
         val deletedFiles: Int,
         val deletedFolders: Int,
         val unchangedFiles: Int,
+        val unreadableFolders: Int = 0,
     )
 
     /** Generators are non-transactional, so ids are taken in blocks: one
@@ -142,6 +144,7 @@ object CatalogScanner {
         var deletedFiles = 0
         var deletedFolders = 0
         var unchanged = 0
+        var unreadable = 0
     }
 
     /** One stored row of a folder, used by the update diff (desktop:
@@ -322,7 +325,10 @@ object CatalogScanner {
             )
             walk(ctx, root, rootId, updateMode = false)
             refreshStatistics(handle, PHYSICAL_STATISTICS_TABLES)
-            ScanResult(volumeId, volumeName, ctx.counters.folders, ctx.counters.files)
+            ScanResult(
+                volumeId, volumeName, ctx.counters.folders, ctx.counters.files,
+                ctx.counters.unreadable,
+            )
         }
     }
 
@@ -412,7 +418,7 @@ object CatalogScanner {
             with(ctx.counters) {
                 UpdateResult(
                     volumeId, folders, files, updated,
-                    deletedFiles, deletedFolders, unchanged,
+                    deletedFiles, deletedFolders, unchanged, unreadable,
                 )
             }
         }
@@ -433,7 +439,14 @@ object CatalogScanner {
 
         val existing =
             if (updateMode) loadFolderMap(ctx.handle, folderId) else null
-        val children = folder.listFiles() ?: return // unreadable = empty
+        // Unreadable: report it and change nothing. Returning before the
+        // delete pass is what keeps the stored entries of an unreadable
+        // folder in update mode; a new scan stores the folder itself with
+        // no contents, which the result counts surface.
+        val children = folder.listFiles() ?: run {
+            ctx.counters.unreadable++
+            return
+        }
 
         // name of a stored row that turned into a real directory on disk
         // (a file replaced by a folder): mark seen, then give the folder a
@@ -494,8 +507,11 @@ object CatalogScanner {
         for (sub in subfolders) {
             if (ctx.isCancelled()) throw ScanCancelledException()
             if (isExcludedChild(folder, sub.dir)) {
-                // Android/data and Android/obb cannot be listed by any app;
-                // cataloging them would store a misleading "empty" row
+                // Android/data and Android/obb cannot be listed by any app,
+                // so nothing is cataloged there. An entry stored earlier
+                // (e.g. by the desktop) is kept, never deleted: the update
+                // cannot see what is inside, so it cannot claim it is gone.
+                sub.entry?.stillThere = true
                 continue
             }
             val entry = sub.entry
@@ -807,6 +823,16 @@ object CatalogScanner {
         } finally {
             CatalogDb.closeCatalog(rh)
         }
+    }
+
+    /**
+     * Re-flags [catalogPath] read-only through the same attach that ends a
+     * scan. Repairs a catalog left read-write by an interrupted scan or a
+     * killed process; needs exclusive access like the flip itself. Must run
+     * on [CatalogDb.dispatcher].
+     */
+    fun restoreReadOnlyFlag(fbHome: String, catalogPath: String) {
+        restoreReadOnly(fbHome, catalogPath)
     }
 
     // ------------------------------------------------------------------
