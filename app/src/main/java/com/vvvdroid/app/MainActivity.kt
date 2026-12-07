@@ -45,6 +45,7 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
@@ -1004,6 +1005,15 @@ private fun ScanProgressScreen(
     cancelling: Boolean,
     onCancel: () -> Unit,
 ) {
+    // A scan can run for minutes. When the device sleeps, the whole process
+    // freezes (the scan thread included) and only resumes on wake-up, so the
+    // screen is held on while the progress level is visible. The flag drops
+    // with this screen (outcome, cancel, Back) and never outlives the scan.
+    val view = LocalView.current
+    DisposableEffect(Unit) {
+        view.keepScreenOn = true
+        onDispose { view.keepScreenOn = false }
+    }
     Column(
         modifier = Modifier.fillMaxSize()
             .windowInsetsPadding(WindowInsets.safeDrawing)
