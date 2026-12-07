@@ -108,8 +108,7 @@ object CatalogScanner {
         null
     }
 
-    private fun extensionOf(file: File): String {
-        val name = file.name
+    private fun extensionOf(name: String): String {
         val dot = name.lastIndexOf('.')
         if (dot < 0 || dot == name.length - 1) return ""
         val ext = name.substring(dot + 1)
@@ -147,20 +146,6 @@ object CatalogScanner {
         var unreadable = 0
     }
 
-    /** One stored row of a folder, used by the update diff (desktop:
-     *  ReadFolderFilesFromDB's name-keyed map). A folder row is identified
-     *  by its non-null PATH_FILE_ID. */
-    private class ExistingEntry(
-        val fileId: Long,
-        val isFolder: Boolean,
-        val pathId: Long?,
-        val storedSize: Long?,
-        val storedTime: LocalDateTime?,
-        val hasAudioMetadata: Boolean,
-    ) {
-        var stillThere = false
-    }
-
     /** Everything a walk needs; the update-mode statements are only present
      *  when re-scanning. */
     private class WalkContext(
@@ -188,9 +173,6 @@ object CatalogScanner {
      *  them would store misleading "empty folder" rows. Everything else is
      *  cataloged exactly like on the desktop (recycle bins included). */
     private val EXCLUDED_CHILDREN = setOf("data", "obb")
-
-    private fun isExcludedChild(parent: File, child: File): Boolean =
-        parent.name == "Android" && child.name in EXCLUDED_CHILDREN
 
     /**
      * Attaches the catalog in read-write mode (the RO→RW flip), runs
@@ -428,170 +410,177 @@ object CatalogScanner {
      * Depth-first walk, shared by cataloging and updating: every disk entry
      * is a file row (or a symlink, stored size 0 and never followed) unless
      * it is a real directory; subfolders are walked after the files,
-     * mirroring the desktop's wxDIR_FILES-then-wxDIR_DIRS order. In update
-     * mode the folder's stored rows are loaded into a name-keyed map first,
-     * seen entries are marked, changed rows are updated and missing ones
-     * deleted at the end of the folder.
+     * mirroring the desktop's wxDIR_FILES-then-wxDIR_DIRS order. The
+     * per-folder decisions live in [planFolder] (unit-tested); this function
+     * executes them against the catalog.
      */
     private fun walk(ctx: WalkContext, folder: File, folderId: Long, updateMode: Boolean) {
         if (ctx.isCancelled()) throw ScanCancelledException()
         ctx.onProgress(folder.path, ctx.counters.folders, ctx.counters.files)
 
-        val existing =
-            if (updateMode) loadFolderMap(ctx.handle, folderId) else null
-        // Unreadable: report it and change nothing. Returning before the
-        // delete pass is what keeps the stored entries of an unreadable
-        // folder in update mode; a new scan stores the folder itself with
-        // no contents, which the result counts surface.
-        val children = folder.listFiles() ?: run {
+        val stored = if (updateMode) loadFolderMap(ctx.handle, folderId) else emptyMap()
+        // Android/data and Android/obb cannot be listed by any app: they are
+        // never cataloged, and stored entries under them (a desktop scan)
+        // are kept - the update cannot see inside, so it cannot claim they
+        // are gone.
+        val excluded = if (folder.name == "Android") EXCLUDED_CHILDREN else emptySet()
+        var diskChildren = folder.listFiles()?.map { diskEntry(it) }
+        if (excluded.isNotEmpty() && diskChildren != null) {
+            diskChildren = diskChildren.filterNot {
+                it.name in excluded && it.isDirectory && !it.isSymlink
+            }
+        }
+        val plan = planFolder(
+            diskChildren,
+            if (excluded.isEmpty()) stored else stored.filterKeys { it !in excluded },
+            MTIME_TOLERANCE,
+        )
+        if (plan.unreadable) {
+            // Report it and change nothing: the plan is empty, so the
+            // stored entries of an unreadable folder survive.
             ctx.counters.unreadable++
             return
         }
 
-        // name of a stored row that turned into a real directory on disk
-        // (a file replaced by a folder): mark seen, then give the folder a
-        // fresh path row without its own FILES row (desktop parity)
-        data class Subfolder(val dir: File, val entry: ExistingEntry?)
-
-        val subfolders = ArrayList<Subfolder>(8)
-        for (child in children) {
+        for (filePlan in plan.files) {
             if (ctx.isCancelled()) throw ScanCancelledException()
-            val isLink = Files.isSymbolicLink(child.toPath())
-            if (!isLink && child.isDirectory) {
-                subfolders.add(Subfolder(child, existing?.get(child.name)))
-                continue
+            val disk = when (filePlan) {
+                is FilePlan.Insert -> filePlan.disk
+                is FilePlan.Update -> filePlan.disk
+                is FilePlan.Keep -> filePlan.disk
             }
-            val entry = existing?.get(child.name)
-            if (entry == null) {
-                ctx.counters.files++
-                val fileId = insertFileRow(ctx, child, folderId)
-                if (ctx.audioMetadata &&
-                    AudioMetadataReader.isAudioExtension(extensionOf(child))
-                ) {
-                    AudioMetadataReader.read(child.path)?.let {
-                        insertAudioMetadata(ctx.handle, fileId, it)
+            val audio = ctx.audioMetadata &&
+                    AudioMetadataReader.isAudioExtension(extensionOf(disk.name))
+            when (filePlan) {
+                is FilePlan.Insert -> {
+                    ctx.counters.files++
+                    val fileId = insertFileRow(ctx, disk, folderId)
+                    if (audio) {
+                        AudioMetadataReader.read(disk.path)?.let {
+                            insertAudioMetadata(ctx.handle, fileId, it)
+                        }
                     }
                 }
-            } else {
-                // whatever kind of row is stored under this name, the disk
-                // now holds a file here: diff it (desktop parity)
-                entry.stillThere = true
-                val newSize = if (isLink) 0L else child.length()
-                val fresh = diskTime(child.lastModified())
-                val changed = (entry.storedSize != null && entry.storedSize != newSize) ||
-                        (entry.storedTime != null &&
-                                Duration.between(entry.storedTime, fresh).abs() > MTIME_TOLERANCE)
-                val metadataUpdated = ctx.audioMetadata &&
-                        AudioMetadataReader.isAudioExtension(extensionOf(child)) &&
-                        updateAudioMetadata(ctx.handle, child, entry, changed)
-                if (changed) {
+                is FilePlan.Update -> {
+                    if (audio) {
+                        updateAudioMetadata(
+                            ctx.handle, disk.path, filePlan.stored, fileChanged = true
+                        )
+                    }
                     CatalogDb.executePrepared(
                         ctx.handle, ctx.updateFileStmt!!,
                         arrayOf(
-                            formatTime(child.lastModified()),
-                            newSize.toString(),
-                            entry.fileId.toString(),
+                            storedFormat.format(disk.modified),
+                            (if (disk.isSymlink) 0L else disk.size).toString(),
+                            filePlan.stored.fileId.toString(),
                         ),
                     )
                     ctx.counters.updated++
-                } else if (metadataUpdated) {
+                }
+                is FilePlan.Keep -> {
+                    val metadataUpdated = audio &&
+                            updateAudioMetadata(
+                                ctx.handle, disk.path, filePlan.stored, fileChanged = false
+                            )
                     // the desktop counts a metadata-only refresh as an
                     // updated file
-                    ctx.counters.updated++
-                } else {
-                    ctx.counters.unchanged++
+                    if (metadataUpdated) ctx.counters.updated++
+                    else ctx.counters.unchanged++
                 }
             }
         }
 
-        for (sub in subfolders) {
+        for (item in plan.folders) {
             if (ctx.isCancelled()) throw ScanCancelledException()
-            if (isExcludedChild(folder, sub.dir)) {
-                // Android/data and Android/obb cannot be listed by any app,
-                // so nothing is cataloged there. An entry stored earlier
-                // (e.g. by the desktop) is kept, never deleted: the update
-                // cannot see what is inside, so it cannot claim it is gone.
-                sub.entry?.stillThere = true
-                continue
-            }
-            val entry = sub.entry
-            if (entry == null) {
-                // brand-new folder: PATHS row + its own FILES row, then its
-                // children are cataloged (nothing stored to diff against)
-                val subId = ctx.paths.get()
-                ctx.counters.folders++
-                CatalogDb.executePrepared(
-                    ctx.handle, ctx.subfolderStmt,
-                    arrayOf(
-                        subId.toString(), ctx.volumeId.toString(),
-                        sub.dir.name, folderId.toString(),
-                    ),
-                )
-                CatalogDb.executePrepared(
-                    ctx.handle, ctx.folderRowStmt,
-                    arrayOf(
-                        ctx.files.get().toString(),
-                        formatTime(sub.dir.lastModified()),
-                        sub.dir.name,
-                        "",
-                        "0",
-                        subId.toString(),
-                        folderId.toString(),
-                    ),
-                )
-                walk(ctx, sub.dir, subId, updateMode = false)
-            } else if (entry.isFolder) {
-                // existing folder: re-scan its children against the stored
-                // rows of its own path id
-                entry.stillThere = true
-                walk(ctx, sub.dir, entry.pathId!!, updateMode = true)
-            } else {
-                // a stored file row where the disk now has a real folder
-                val subId = ctx.paths.get()
-                entry.stillThere = true
-                CatalogDb.executePrepared(
-                    ctx.handle, ctx.subfolderStmt,
-                    arrayOf(
-                        subId.toString(), ctx.volumeId.toString(),
-                        sub.dir.name, folderId.toString(),
-                    ),
-                )
-                walk(ctx, sub.dir, subId, updateMode = false)
+            when (item) {
+                is FolderPlanItem.Insert -> {
+                    // brand-new folder: PATHS row + its own FILES row, then
+                    // its children are cataloged (nothing stored to diff)
+                    val subId = ctx.paths.get()
+                    ctx.counters.folders++
+                    CatalogDb.executePrepared(
+                        ctx.handle, ctx.subfolderStmt,
+                        arrayOf(
+                            subId.toString(), ctx.volumeId.toString(),
+                            item.disk.name, folderId.toString(),
+                        ),
+                    )
+                    CatalogDb.executePrepared(
+                        ctx.handle, ctx.folderRowStmt,
+                        arrayOf(
+                            ctx.files.get().toString(),
+                            storedFormat.format(item.disk.modified),
+                            item.disk.name,
+                            "",
+                            "0",
+                            subId.toString(),
+                            folderId.toString(),
+                        ),
+                    )
+                    walk(ctx, File(item.disk.path), subId, updateMode = false)
+                }
+                is FolderPlanItem.Recurse -> {
+                    // existing folder: re-scan its children against the
+                    // stored rows of its own path id
+                    walk(ctx, File(item.disk.path), item.stored.pathId!!, updateMode = true)
+                }
+                is FolderPlanItem.FileBecameFolder -> {
+                    // a stored file row where the disk now has a real
+                    // folder: fresh path row, no folder FILES row (desktop
+                    // parity), the old row stays
+                    val subId = ctx.paths.get()
+                    CatalogDb.executePrepared(
+                        ctx.handle, ctx.subfolderStmt,
+                        arrayOf(
+                            subId.toString(), ctx.volumeId.toString(),
+                            item.disk.name, folderId.toString(),
+                        ),
+                    )
+                    walk(ctx, File(item.disk.path), subId, updateMode = false)
+                }
             }
         }
 
         // everything stored under this folder that the disk no longer has
-        if (existing != null) {
-            for (entry in existing.values) {
-                if (entry.stillThere) continue
-                if (entry.isFolder) {
-                    CatalogDb.executePrepared(
-                        ctx.handle, ctx.deleteFolderStmt!!,
-                        arrayOf(entry.pathId.toString()),
-                    )
-                    ctx.counters.deletedFolders++
-                } else {
-                    CatalogDb.executePrepared(
-                        ctx.handle, ctx.deleteFileStmt!!,
-                        arrayOf(entry.fileId.toString()),
-                    )
-                    ctx.counters.deletedFiles++
-                }
+        for (entry in plan.deletions) {
+            if (entry.isFolder) {
+                CatalogDb.executePrepared(
+                    ctx.handle, ctx.deleteFolderStmt!!,
+                    arrayOf(entry.pathId.toString()),
+                )
+                ctx.counters.deletedFolders++
+            } else {
+                CatalogDb.executePrepared(
+                    ctx.handle, ctx.deleteFileStmt!!,
+                    arrayOf(entry.fileId.toString()),
+                )
+                ctx.counters.deletedFiles++
             }
         }
     }
 
-    private fun insertFileRow(ctx: WalkContext, child: File, folderId: Long): Long {
-        val isLink = Files.isSymbolicLink(child.toPath())
+    /** Snapshot of one disk entry for the planner. Symlinks keep their
+     *  target's isDirectory/size from File (the planner treats them as
+     *  files, size 0, never followed). */
+    private fun diskEntry(file: File) = DiskEntry(
+        name = file.name,
+        path = file.path,
+        isDirectory = file.isDirectory,
+        isSymlink = Files.isSymbolicLink(file.toPath()),
+        size = file.length(),
+        modified = diskTime(file.lastModified()),
+    )
+
+    private fun insertFileRow(ctx: WalkContext, disk: DiskEntry, folderId: Long): Long {
         val fileId = ctx.files.get()
         CatalogDb.executePrepared(
             ctx.handle, ctx.fileStmt,
             arrayOf(
                 fileId.toString(),
-                formatTime(child.lastModified()),
-                child.name,
-                extensionOf(child),
-                (if (isLink) 0L else child.length()).toString(),
+                storedFormat.format(disk.modified),
+                disk.name,
+                extensionOf(disk.name),
+                (if (disk.isSymlink) 0L else disk.size).toString(),
                 folderId.toString(),
             ),
         )
@@ -601,7 +590,7 @@ object CatalogScanner {
     /** All rows stored under one folder, keyed by name (desktop:
      *  ReadFolderFilesFromDB, including the FILES_AUDIO_METADATA join the
      *  update diff needs). Folder rows carry their own PATHS id. */
-    private fun loadFolderMap(handle: Long, folderId: Long): MutableMap<String, ExistingEntry> {
+    private fun loadFolderMap(handle: Long, folderId: Long): MutableMap<String, StoredEntry> {
         val rows = CatalogDb.queryHandle(
             handle,
             "SELECT CAST(F.FILE_ID AS VARCHAR(20)), CAST(F.FILE_NAME AS VARCHAR(1000)), " +
@@ -610,10 +599,10 @@ object CatalogScanner {
                     "FROM FILES F LEFT JOIN FILES_AUDIO_METADATA M ON M.FILE_ID = F.FILE_ID " +
                     "WHERE F.PATH_ID = $folderId"
         )
-        val map = HashMap<String, ExistingEntry>(rows.size * 2)
+        val map = HashMap<String, StoredEntry>(rows.size * 2)
         for (row in rows) {
             val pathId = row[4]?.toLongOrNull()
-            map[row[1].orEmpty()] = ExistingEntry(
+            map[row[1].orEmpty()] = StoredEntry(
                 fileId = row[0]!!.toLong(),
                 isFolder = pathId != null,
                 pathId = pathId,
@@ -673,12 +662,12 @@ object CatalogScanner {
      *  metadata-only refresh counts as an updated file. */
     private fun updateAudioMetadata(
         handle: Long,
-        file: File,
-        entry: ExistingEntry,
+        path: String,
+        entry: StoredEntry,
         fileChanged: Boolean,
     ): Boolean {
         if (entry.hasAudioMetadata && !fileChanged) return false
-        val tags = AudioMetadataReader.read(file.path)
+        val tags = AudioMetadataReader.read(path)
         if (tags != null) {
             if (entry.hasAudioMetadata) deleteAudioMetadata(handle, entry.fileId)
             insertAudioMetadata(handle, entry.fileId, tags)

@@ -2255,11 +2255,19 @@ private fun App(
             val outcome = try {
                 val fbHome = ensureFirebirdHome(activity)
                 withContext(CatalogDb.dispatcher) {
+                    // The walk reports every folder; post at most five UI
+                    // updates per second so a huge tree cannot flood the
+                    // main thread. The outcome screen shows the final counts.
+                    var lastProgressPost = 0L
                     val progress: (String, Int, Int) -> Unit = { path, folders, files ->
-                        activity.runOnUiThread {
-                            scanCurrentFolder = path
-                            scanFolders = folders
-                            scanFiles = files
+                        val now = System.currentTimeMillis()
+                        if (now - lastProgressPost >= 200) {
+                            lastProgressPost = now
+                            activity.runOnUiThread {
+                                scanCurrentFolder = path
+                                scanFolders = folders
+                                scanFiles = files
+                            }
                         }
                     }
                     if (targetVolume == null) {
