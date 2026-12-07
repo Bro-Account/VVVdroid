@@ -1669,6 +1669,9 @@ private fun App(
     var searchQuery by remember { mutableStateOf<String?>(null) }
     var searchHits by remember { mutableStateOf<List<CatalogDb.SearchHit>>(emptyList()) }
     var searchLoading by remember { mutableStateOf(false) }
+    // keyset of the next page (null = no more) and the page fetch in flight
+    var searchNext by remember { mutableStateOf<CatalogDb.SearchKey?>(null) }
+    var searchMoreLoading by remember { mutableStateOf(false) }
     var searchHitInfo by remember { mutableStateOf<CatalogDb.SearchHit?>(null) }
 
     // Application settings are a full-screen level, like search. The
@@ -1734,6 +1737,8 @@ private fun App(
                     searchHitInfo = null
                     entriesLoading = false
                     searchLoading = false
+                    searchNext = null
+                    searchMoreLoading = false
                     status = "Catalog was closed or replaced."
                 }
             }
@@ -1762,6 +1767,8 @@ private fun App(
         searchHitInfo = null
         entriesLoading = false
         searchLoading = false
+        searchNext = null
+        searchMoreLoading = false
     }
 
     fun closeSearch() {
@@ -1774,11 +1781,42 @@ private fun App(
         searchHits = emptyList()
         searchText = ""
         searchLoading = false
+        searchNext = null
+        searchMoreLoading = false
     }
 
     fun runSearch() {
         val term = searchText.trim()
         if (term.isNotEmpty()) searchQuery = term
+    }
+
+    /** Appends the next keyset page. Results are dropped unless the query
+     *  and the catalog are still the ones that started the fetch. */
+    fun loadMoreSearch() {
+        val h = handle ?: return
+        val q = searchQuery ?: return
+        val after = searchNext ?: return
+        if (searchMoreLoading || searchLoading) return
+        searchMoreLoading = true
+        scope.launch {
+            val page = try {
+                withContext(CatalogDb.dispatcher) {
+                    CatalogDb.search(h, q, SEARCH_LIMIT, after)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                activity.runOnUiThread { status = "Search failed: ${e.message}" }
+                null
+            }
+            activity.runOnUiThread {
+                searchMoreLoading = false
+                if (page != null && searchQuery == q && handle == h) {
+                    searchHits = searchHits + page.hits
+                    searchNext = page.next
+                }
+            }
+        }
     }
 
     /** Moves a successfully opened catalog to the front of the local history. */
@@ -2592,7 +2630,9 @@ private fun App(
         }
         searchLoading = true
         searchHits = emptyList()
-        val found = try {
+        searchNext = null
+        searchMoreLoading = false
+        val page = try {
             withContext(CatalogDb.dispatcher) { CatalogDb.search(h, q, SEARCH_LIMIT) }
         } catch (e: CancellationException) {
             throw e
@@ -2601,7 +2641,10 @@ private fun App(
             null
         }
         searchLoading = false
-        if (found != null) searchHits = found
+        if (page != null) {
+            searchHits = page.hits
+            searchNext = page.next
+        }
     }
 
     // Audio tags are loaded only when an info dialog is open. A missing row
@@ -2974,11 +3017,26 @@ private fun App(
                                 "No file name contains \"$term\" in any volume.",
                             )
                             else -> {
-                                if (searchHits.size >= SEARCH_LIMIT) {
-                                    Text(
-                                        "First $SEARCH_LIMIT matches across all volumes.",
-                                        fontSize = 12.sp,
-                                    )
+                                // Paging control stays above the list: a
+                                // footer after hundreds of rows would only
+                                // be reachable by scrolling to the end.
+                                if (searchNext != null || searchMoreLoading) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Text(
+                                            "Showing ${searchHits.size} matches.",
+                                            fontSize = 12.sp,
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                        Button(
+                                            enabled = !searchMoreLoading,
+                                            onClick = { loadMoreSearch() },
+                                        ) {
+                                            Text(
+                                                if (searchMoreLoading) "Loading…"
+                                                else "Load more"
+                                            )
+                                        }
+                                    }
                                 }
                                 LazyColumn(
                                     modifier = Modifier.weight(1f),

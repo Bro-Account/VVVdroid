@@ -572,32 +572,54 @@ object CatalogDb {
         return parts.joinToString(" / ")
     }
 
+    /** Position of one page's last hit in the search order
+     *  (`UPPER(FILE_NAME)`, `FILE_ID`): the next page starts strictly after
+     *  it. Keyset paging - unlike OFFSET - cannot duplicate or skip rows
+     *  when the catalog changes between requests. */
+    data class SearchKey(val upperName: String, val fileId: Long)
+
+    /** One search page and, when it was full, the key for the next one. */
+    data class SearchPage(val hits: List<SearchHit>, val next: SearchKey?)
+
     /**
      * File-name search across all volumes. [term] is inserted as a SQL string
-     * literal (single quotes doubled), never concatenated unescaped.
-     * Returns at most [limit] hits; callers show a "first N" hint.
+     * literal (single quotes doubled), never concatenated unescaped; the
+     * keyset values also come from the engine itself, so its UPPER() is the
+     * one that orders both pages. [after] continues a previous page.
      */
-    fun search(session: CatalogSession, term: String, limit: Int = 500): List<SearchHit> {
+    fun search(
+        session: CatalogSession,
+        term: String,
+        limit: Int = 500,
+        after: SearchKey? = null,
+    ): SearchPage {
         requireCurrent(session)
         val needle = term.trim().take(200)
-        if (needle.isEmpty()) return emptyList()
+        if (needle.isEmpty()) return SearchPage(emptyList(), null)
         val escaped = needle.replace("'", "''")
+        val afterClause = after?.let {
+            val name = it.upperName.replace("'", "''")
+            "AND (UPPER(FILE_NAME) > '$name' OR " +
+                    "(UPPER(FILE_NAME) = '$name' AND FILE_ID > ${it.fileId})) "
+        }.orEmpty()
 
         val rows = query(
             session,
             "SELECT FIRST $limit CAST(FILE_ID AS VARCHAR(20)), " +
                     "CAST(FILE_NAME AS VARCHAR(1000)), CAST(FILE_SIZE AS VARCHAR(20)), " +
-                    "CAST(FILE_DATETIME AS VARCHAR(32)), FILE_EXT, CAST(PATH_ID AS VARCHAR(20)) " +
+                    "CAST(FILE_DATETIME AS VARCHAR(32)), FILE_EXT, CAST(PATH_ID AS VARCHAR(20)), " +
+                    "UPPER(FILE_NAME) " +
                     "FROM FILES WHERE PATH_FILE_ID IS NULL " +
                     "AND UPPER(FILE_NAME) CONTAINING UPPER('$escaped') " +
-                    "ORDER BY UPPER(FILE_NAME)"
+                    afterClause +
+                    "ORDER BY UPPER(FILE_NAME), FILE_ID"
         )
-        if (rows.isEmpty()) return emptyList()
+        if (rows.isEmpty()) return SearchPage(emptyList(), null)
 
         val paths = pathIndex(session)
         val volumeNames = volumes(session).associate { it.id to it.name }
 
-        return rows.map { row ->
+        val hits = rows.map { row ->
             val pathId = row[5]!!.toLong()
             val node = paths[pathId]
             SearchHit(
@@ -610,5 +632,9 @@ object CatalogDb {
                 folderPath = folderPath(paths, pathId),
             )
         }
+        val next = if (rows.size >= limit) {
+            SearchKey(rows.last()[6].orEmpty(), rows.last()[0]!!.toLong())
+        } else null
+        return SearchPage(hits, next)
     }
 }
