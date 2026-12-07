@@ -26,6 +26,7 @@ import androidx.core.content.edit
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -159,6 +160,10 @@ private sealed class Crumb(val title: String) {
     class Volume(val id: Long, val rootId: Long, title: String) : Crumb(title)
     class Folder(val volumeId: Long, val id: Long, title: String) : Crumb(title)
 }
+
+/** What a search covers: everything, the current volume, or the current
+ *  folder and its subtree. */
+private enum class SearchScope { ALL, VOLUME, FOLDER }
 
 /** A catalog a provider exposes only as a stream (no resolvable path); it has
  *  to be copied into app storage before Firebird can open it. */
@@ -1658,12 +1663,27 @@ private fun App(
     var searchText by remember { mutableStateOf("") }
     var searchOpen by remember { mutableStateOf(false) }
     var searchMode by remember { mutableStateOf(CatalogDb.SearchMode.CONTAINS) }
+    var searchScope by remember { mutableStateOf(SearchScope.ALL) }
     var searchQuery by remember { mutableStateOf<String?>(null) }
     var searchHits by remember { mutableStateOf<List<CatalogDb.SearchHit>>(emptyList()) }
     var searchLoading by remember { mutableStateOf(false) }
     // keyset of the next page (null = no more) and the page fetch in flight
     var searchNext by remember { mutableStateOf<CatalogDb.SearchKey?>(null) }
     var searchMoreLoading by remember { mutableStateOf(false) }
+
+    // Scope options come from the browse position: a volume is available
+    // whenever one is open, a folder only inside one. A scope that no longer
+    // applies falls back to all volumes instead of searching the wrong tree.
+    val scopeVolume = crumbs.firstOrNull { it is Crumb.Volume } as? Crumb.Volume
+    val scopeFolder = crumbs.lastOrNull() as? Crumb.Folder
+    val effectiveScope = when {
+        searchScope == SearchScope.FOLDER && scopeFolder != null -> SearchScope.FOLDER
+        searchScope == SearchScope.VOLUME && scopeVolume != null -> SearchScope.VOLUME
+        else -> SearchScope.ALL
+    }
+    // Navigating invalidates the scope; closing and reopening search at the
+    // same place keeps it.
+    LaunchedEffect(crumbs) { searchScope = SearchScope.ALL }
 
     // Long scans and searches keep the display on: when the device sleeps
     // the whole process is suspended and the work only resumes on wake-up.
@@ -1800,12 +1820,15 @@ private fun App(
         val q = searchQuery ?: return
         val after = searchNext ?: return
         val m = searchMode
+        val s = effectiveScope
+        val v = if (s == SearchScope.VOLUME) scopeVolume?.id else null
+        val f = if (s == SearchScope.FOLDER) scopeFolder?.id else null
         if (searchMoreLoading || searchLoading) return
         searchMoreLoading = true
         scope.launch {
             val page = try {
                 withContext(CatalogDb.dispatcher) {
-                    CatalogDb.search(h, q, SEARCH_LIMIT, m, after)
+                    CatalogDb.search(h, q, SEARCH_LIMIT, m, after, v, f)
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -1815,7 +1838,9 @@ private fun App(
             }
             activity.runOnUiThread {
                 searchMoreLoading = false
-                if (page != null && searchQuery == q && searchMode == m && handle == h) {
+                if (page != null && searchQuery == q && searchMode == m &&
+                    searchScope == s && handle == h
+                ) {
                     searchHits = searchHits + page.hits
                     searchNext = page.next
                 }
@@ -2625,7 +2650,7 @@ private fun App(
 
     // Search runs off the UI thread; [searchQuery] doubles as the trigger and
     // as the term shown in the results header.
-    LaunchedEffect(handle, searchQuery, searchMode) {
+    LaunchedEffect(handle, searchQuery, searchMode, effectiveScope, scopeVolume?.id, scopeFolder?.id) {
         val h = handle
         val q = searchQuery
         if (h == null || q == null) {
@@ -2637,8 +2662,12 @@ private fun App(
         searchNext = null
         searchMoreLoading = false
         val mode = searchMode
+        val volumeScope = if (effectiveScope == SearchScope.VOLUME) scopeVolume?.id else null
+        val folderScope = if (effectiveScope == SearchScope.FOLDER) scopeFolder?.id else null
         val page = try {
-            withContext(CatalogDb.dispatcher) { CatalogDb.search(h, q, SEARCH_LIMIT, mode) }
+            withContext(CatalogDb.dispatcher) {
+                CatalogDb.search(h, q, SEARCH_LIMIT, mode, null, volumeScope, folderScope)
+            }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Throwable) {
@@ -3027,6 +3056,33 @@ private fun App(
                             }
                         }
 
+                        // Scope, from the browse position: all volumes, the
+                        // open volume, or the open folder's subtree.
+                        Row(
+                            modifier = Modifier.horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            FilterChip(
+                                selected = effectiveScope == SearchScope.ALL,
+                                onClick = { searchScope = SearchScope.ALL },
+                                label = { Text("All volumes") },
+                            )
+                            scopeVolume?.let { vol ->
+                                FilterChip(
+                                    selected = effectiveScope == SearchScope.VOLUME,
+                                    onClick = { searchScope = SearchScope.VOLUME },
+                                    label = { Text("Volume: ${vol.title}") },
+                                )
+                            }
+                            scopeFolder?.let { fol ->
+                                FilterChip(
+                                    selected = effectiveScope == SearchScope.FOLDER,
+                                    onClick = { searchScope = SearchScope.FOLDER },
+                                    label = { Text("Folder: ${fol.title}") },
+                                )
+                            }
+                        }
+
                         StorageAccessWarning(hasAllFiles, catalogOpen = true)
 
                         val term = searchQuery
@@ -3226,6 +3282,9 @@ private fun App(
                                     "${entries.count { !it.isFolder }} files",
                             fontSize = 12.sp,
                         )
+                        // Also reachable here so the search scope has the
+                        // volume/folder context on phones too.
+                        TextButton(onClick = { searchOpen = true }) { Text("Search") }
                     }
 
                     Text(

@@ -607,6 +607,8 @@ object CatalogDb {
         limit: Int = 500,
         mode: SearchMode = SearchMode.CONTAINS,
         after: SearchKey? = null,
+        volumeId: Long? = null,
+        folderPathId: Long? = null,
     ): SearchPage {
         requireCurrent(session)
         val needle = term.trim().take(200)
@@ -625,15 +627,32 @@ object CatalogDb {
             "AND (UPPER(FILE_NAME) > '$name' OR " +
                     "(UPPER(FILE_NAME) = '$name' AND FILE_ID > ${it.fileId})) "
         }.orEmpty()
+        // Scope: a folder means its whole subtree (a search that missed
+        // subfolders would surprise), a volume means every path it owns.
+        val scopeCte = if (folderPathId != null) {
+            "WITH RECURSIVE SUB (PATH_ID) AS (" +
+                    "SELECT PATH_ID FROM PATHS WHERE PATH_ID = $folderPathId " +
+                    "UNION ALL " +
+                    "SELECT P.PATH_ID FROM PATHS P JOIN SUB S ON P.FATHER_ID = S.PATH_ID" +
+                    ") "
+        } else ""
+        val scopeClause = when {
+            folderPathId != null -> "AND PATH_ID IN (SELECT PATH_ID FROM SUB) "
+            volumeId != null ->
+                "AND PATH_ID IN (SELECT PATH_ID FROM PATHS WHERE VOLUME_ID = $volumeId) "
+            else -> ""
+        }
 
         val rows = query(
             session,
-            "SELECT FIRST $limit CAST(FILE_ID AS VARCHAR(20)), " +
+            scopeCte +
+                    "SELECT FIRST $limit CAST(FILE_ID AS VARCHAR(20)), " +
                     "CAST(FILE_NAME AS VARCHAR(1000)), CAST(FILE_SIZE AS VARCHAR(20)), " +
                     "CAST(FILE_DATETIME AS VARCHAR(32)), FILE_EXT, CAST(PATH_ID AS VARCHAR(20)), " +
                     "UPPER(FILE_NAME) " +
                     "FROM FILES WHERE PATH_FILE_ID IS NULL " +
                     "AND $match " +
+                    scopeClause +
                     afterClause +
                     "ORDER BY UPPER(FILE_NAME), FILE_ID"
         )
