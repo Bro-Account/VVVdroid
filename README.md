@@ -74,20 +74,20 @@ them once.
 
 ## Status
 
-The current development round (0.8, staged for release) adds the write
-side: a folder scan catalogs Android storage into a new volume, or
-re-scans an existing one recording added, changed and gone files;
-audio tags are stored optionally during scans (Settings); "New
-catalog…" creates an empty catalog on the device; and the folder
+Version 0.8 adds the write side: a folder scan catalogs Android storage
+into a new volume, or re-scans an existing one recording added, changed
+and gone files; audio tags are stored optionally during scans (Settings);
+"New catalog…" creates an empty catalog on the device; and the folder
 browser is built in, with every folder selectable — including the ones
-the system tree picker refuses.
+the system tree picker refuses. Search pages through results with Load
+more, offers Contains / Starts with / Exact modes and can be scoped to the
+current volume or folder.
 
-Version 0.7 opens catalogs in place or as a private copy, browses volumes,
-folders and files, shows file info and stored audio tags, searches file names
-across all volumes, and supports file-manager hand-offs, recent catalogs,
-storage-access controls and display settings. Wide screens (600dp and up) get
-a persistent two-pane tablet layout with volume navigation beside the folder
-contents.
+Catalogs open in place or as a private copy, browse volumes, folders and
+files, show file info and stored audio tags, search file names across all
+volumes, and support file-manager hand-offs, recent catalogs, storage-access
+controls and display settings. Wide screens (600dp and up) get a persistent
+two-pane tablet layout with volume navigation beside the folder contents.
 
 Folder listings come from the `PATHS` tree (`VOLUME_ID` + `FATHER_ID`) and
 the files attached to that path (`FILES.PATH_ID`); a folder's own `FILES`
