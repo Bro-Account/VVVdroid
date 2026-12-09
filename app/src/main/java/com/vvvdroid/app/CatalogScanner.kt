@@ -175,28 +175,46 @@ object CatalogScanner {
     private val EXCLUDED_CHILDREN = setOf("data", "obb")
 
     /**
-     * Attaches the catalog in read-write mode (the RO→RW flip), runs
-     * [block] inside one write transaction, commits, and restores the
-     * read-only flag — on success, on failure and on cancellation alike.
-     * Must run on [CatalogDb.dispatcher]; nothing else may be attached.
+     * Attaches the catalog for writing, runs [block] inside one write
+     * transaction and commits it.
      *
-     * Before committing, the catalog path is verified to still resolve to
-     * the same file it did at attach time: a sync agent replacing the file
-     * mid-scan (desktop copy arrived) would otherwise silently discard the
-     * scan's writes — or worse, interleave with them. On mismatch the scan
-     * is rolled back and reported.
+     * Local catalog: the attach is the RO→RW flip and the read-only flag is
+     * restored afterwards - on success, on failure and on cancellation
+     * alike. Before committing, the path is verified to still resolve to
+     * the same file it did at attach time: a sync agent replacing it
+     * mid-scan would otherwise silently discard the scan's writes - or
+     * worse, interleave with them.
+     *
+     * Server catalog ([server] non-null): a plain authenticated attach -
+     * the read-only flag belongs to the server's database and is never
+     * flipped from the client. A read-only catalog is refused before any
+     * write with a clear message; there is no local file to guard or
+     * restore.
+     *
+     * Must run on [CatalogDb.dispatcher]; nothing else may be attached.
      */
     private inline fun <T> withWritableCatalog(
         fbHome: String,
         catalogPath: String,
+        server: CatalogTarget.Server? = null,
         block: (handle: Long) -> T,
     ): T {
-        val identity = fileIdentity(catalogPath)
+        val identity = if (server == null) fileIdentity(catalogPath) else null
         var result: T? = null
         var failure: Throwable? = null
-        val handle = CatalogDb.openCatalog(catalogPath, fbHome, CatalogDb.ATTACH_READ_WRITE)
+        val handle = if (server == null) {
+            CatalogDb.openCatalog(catalogPath, fbHome, CatalogDb.ATTACH_READ_WRITE)
+        } else {
+            CatalogDb.openServerCatalog(catalogPath, fbHome, server.user, server.password)
+        }
         try {
             CatalogDb.initializationError(handle)?.let { throw IllegalStateException(it) }
+            if (server != null && CatalogDb.dbReadOnly(handle)) {
+                throw IllegalStateException(
+                    "the catalog is read-only on the server; clear the flag there " +
+                            "first (gfix -mode read_write)"
+                )
+            }
             CatalogDb.beginWrite(handle)
             try {
                 result = block(handle)
@@ -220,10 +238,12 @@ object CatalogScanner {
                 if (failure == null) failure = e
             }
         }
-        try {
-            restoreReadOnly(fbHome, catalogPath)
-        } catch (e: Throwable) {
-            if (failure == null) failure = e
+        if (server == null) {
+            try {
+                restoreReadOnly(fbHome, catalogPath)
+            } catch (e: Throwable) {
+                if (failure == null) failure = e
+            }
         }
         failure?.let { throw it }
         return result!!
@@ -241,9 +261,11 @@ object CatalogScanner {
 
     /**
      * Scans [folderPath] into a new volume named [volumeName] of the catalog
-     * at [catalogPath]. Throws on any failure (nothing is committed then);
-     * the read-only flag is restored in every case. [isCancelled] is polled
-     * per entry and aborts with [ScanCancelledException] (rolled back).
+     * at [catalogPath] (a local file, or a server connection string with
+     * [server] set). Throws on any failure (nothing is committed then); a
+     * local read-only flag is restored in every case. [isCancelled] is
+     * polled per entry and aborts with [ScanCancelledException] (rolled
+     * back).
      */
     fun catalogVolume(
         fbHome: String,
@@ -253,11 +275,12 @@ object CatalogScanner {
         withAudioMetadata: Boolean = true,
         isCancelled: () -> Boolean = { false },
         onProgress: (folder: String, folders: Int, files: Int) -> Unit = { _, _, _ -> },
+        server: CatalogTarget.Server? = null,
     ): ScanResult {
         val root = File(folderPath)
         if (!root.isDirectory) throw IllegalArgumentException("not a folder: $folderPath")
 
-        return withWritableCatalog(fbHome, catalogPath) { handle ->
+        return withWritableCatalog(fbHome, catalogPath, server) { handle ->
             val version = CatalogDb.dbVersion(handle).trim().toIntOrNull() ?: 0
             val volumeId = IdSource(handle, "GEN_VOLUMES_ID").get()
             insertVolumeRow(handle, version, volumeId, volumeName, folderPath)
@@ -330,11 +353,12 @@ object CatalogScanner {
         withAudioMetadata: Boolean = true,
         isCancelled: () -> Boolean = { false },
         onProgress: (folder: String, folders: Int, files: Int) -> Unit = { _, _, _ -> },
+        server: CatalogTarget.Server? = null,
     ): UpdateResult {
         val root = File(folderPath)
         if (!root.isDirectory) throw IllegalArgumentException("not a folder: $folderPath")
 
-        return withWritableCatalog(fbHome, catalogPath) { handle ->
+        return withWritableCatalog(fbHome, catalogPath, server) { handle ->
             val rootId = CatalogDb.queryHandle(
                 handle,
                 "SELECT CAST(PATH_ID AS VARCHAR(20)) FROM PATHS " +
@@ -796,12 +820,19 @@ object CatalogScanner {
         ).map { it.first().orEmpty().trim() }.toSet()
         for (table in tables) {
             if (table !in present) continue
-            CatalogDb.executeUpdate(
-                handle,
-                "EXECUTE PROCEDURE SP_SET_STATISTICS_TABLE(?)",
-                arrayOf(table),
-                "s",
-            )
+            try {
+                CatalogDb.executeUpdate(
+                    handle,
+                    "EXECUTE PROCEDURE SP_SET_STATISTICS_TABLE(?)",
+                    arrayOf(table),
+                    "s",
+                )
+            } catch (e: Throwable) {
+                // Statistics are an optimization: a client user on a server
+                // may lack the ALTER privilege the procedure needs. The
+                // scan's data is fine - never abort it for this.
+                Log.w("VVVdroid", "statistics refresh skipped for $table: ${e.message}")
+            }
         }
     }
 

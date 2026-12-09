@@ -735,6 +735,11 @@ private const val SCAN_WARNING =
             "copy of the catalog arrives while scanning (e.g. from the " +
             "desktop), the scan stops safely without writing."
 
+/** Server variant: the client never flips the flag of a server database. */
+private const val SERVER_SCAN_WARNING =
+    "During the scan the catalog on the server is updated in place. If it " +
+            "is read-only there, the scan stops without writing."
+
 /** Composed inside a dialog's content slot, this hooks the dialog
  *  window's own back dispatcher (the activity's never sees a key
  *  addressed to the focused dialog window). Standard Android behavior:
@@ -763,6 +768,7 @@ private fun ScanSetupDialog(
     folderPath: String,
     volumeName: String,
     folderError: String?,
+    serverMode: Boolean,
     onFolderPathChange: (String) -> Unit,
     onVolumeNameChange: (String) -> Unit,
     onBrowse: () -> Unit,
@@ -851,7 +857,10 @@ private fun ScanSetupDialog(
                             "modification times; symlinks are stored but never followed.",
                     fontSize = 12.sp,
                 )
-                Text(SCAN_WARNING, fontSize = 12.sp)
+                Text(
+                    if (serverMode) SERVER_SCAN_WARNING else SCAN_WARNING,
+                    fontSize = 12.sp,
+                )
             }
         },
         confirmButton = {
@@ -1690,6 +1699,9 @@ private fun App(
     var scanFiles by remember { mutableStateOf(0) }
     var scanOutcome by remember { mutableStateOf<String?>(null) }
     var scanCatalogPath by remember { mutableStateOf("") }
+    // server connection of the running/finished scan (the open session is
+    // closed while scanning; the outcome screen reconnects with this)
+    var scanServerTarget by remember { mutableStateOf<CatalogTarget.Server?>(null) }
     // phone volume screen long-press details
     var phoneVolumeInfo by remember { mutableStateOf<CatalogDb.Volume?>(null) }
     // phone volume screen ⋮ → Catalog status dialog (the tablet layout has
@@ -2423,10 +2435,6 @@ private fun App(
     // ---- cataloging (0.8-dev round) -------------------------------------
 
     fun openScanDialogForNew() {
-        if (serverConnection != null) {
-            status = "Scanning into server catalogs is not available yet."
-            return
-        }
         scanUpdateVolume = null
         scanFolderPath = ""
         scanVolumeName = ""
@@ -2435,10 +2443,6 @@ private fun App(
     }
 
     fun openScanDialogForUpdate(volume: CatalogDb.Volume) {
-        if (serverConnection != null) {
-            status = "Scanning into server catalogs is not available yet."
-            return
-        }
         scanUpdateVolume = volume
         scanFolderPath = volume.physicalPath.orEmpty()
         scanVolumeName = volume.name
@@ -2448,20 +2452,24 @@ private fun App(
 
     fun reopenAfterScan() {
         scanOutcome = null
+        val server = scanServerTarget
+        scanServerTarget = null
+        if (server != null) {
+            openServerTarget(server)
+            return
+        }
         val path = scanCatalogPath
         if (path.isNotBlank()) startOpen(path, MainActivity.MODE_AUTO)
     }
 
     fun startScan() {
-        if (serverConnection != null) {
-            scanDialogOpen = false
-            scanOutcome = "Scanning into server catalogs is not available yet."
-            return
-        }
         val targetVolume = scanUpdateVolume
         val folder = scanFolderPath.trim()
         val name = scanVolumeName.trim()
-        val catalogPath = dbPath
+        // The catalog is closed for the scan; keep the server connection so
+        // the outcome screen can reconnect.
+        val server = serverConnection
+        val catalogPath = server?.connectionString ?: dbPath
         if (folder.isBlank()) return
         if (targetVolume == null && name.isBlank()) return
         if (openCopyPath != null) {
@@ -2482,7 +2490,8 @@ private fun App(
         scanDialogOpen = false
         scanCancelFlag.set(false)
         scanCatalogPath = catalogPath
-        closeOpen() // the read-write flip needs exclusive access
+        scanServerTarget = server
+        closeOpen() // local scans: the read-write flip needs exclusive access
         scanRunning = true
         scanCancelling = false
         scanCurrentFolder = folder
@@ -2514,6 +2523,7 @@ private fun App(
                             withAudioMetadata = scanAudioMetadata,
                             isCancelled = { scanCancelFlag.get() },
                             onProgress = progress,
+                            server = server,
                         )
                         "Added ${r.addedFiles} files in ${r.addedFolders} folders " +
                                 "to the new volume \"${r.volumeName}\"." +
@@ -2524,6 +2534,7 @@ private fun App(
                             withAudioMetadata = scanAudioMetadata,
                             isCancelled = { scanCancelFlag.get() },
                             onProgress = progress,
+                            server = server,
                         )
                         "Volume \"${targetVolume.name}\": added ${r.addedFiles} files " +
                                 "(${r.addedFolders} folders), updated ${r.updatedFiles}, " +
@@ -3807,6 +3818,7 @@ private fun App(
                     folderPath = scanFolderPath,
                     volumeName = scanVolumeName,
                     folderError = scanFolderError,
+                    serverMode = serverConnection != null,
                     onFolderPathChange = {
                         scanFolderPath = it
                         scanFolderError = null
