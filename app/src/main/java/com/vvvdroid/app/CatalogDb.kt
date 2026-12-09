@@ -443,24 +443,27 @@ object CatalogDb {
 
     /**
      * Counts the objects of [volumeId]: plain files plus real folders.
-     * Root PATHS rows (no father) are the volume's synthetic roots, not
-     * folders inside it, so they are excluded. Folder rows in FILES point at
-     * their own PATHS entry (PATH_FILE_ID), so only real files are counted.
+     * Same query shape as the desktop's volume information: one recursive
+     * walk of the volume's path tree joined to FILES. Folder rows in FILES
+     * carry their own PATHS id in PATH_FILE_ID, so files = rows - folders.
+     * Root rows have no FILES row of their own and only seed the walk.
      */
     fun objectCounts(session: CatalogSession, volumeId: Long): ObjectCounts {
         requireCurrent(session)
-        val files = query(
+        val row = query(
             session,
-            "SELECT CAST(COUNT(*) AS VARCHAR(20)) FROM FILES " +
-                    "WHERE PATH_FILE_ID IS NULL AND PATH_ID IN " +
-                    "(SELECT PATH_ID FROM PATHS WHERE VOLUME_ID = $volumeId)"
-        ).first()[0]!!.toLong()
-        val folders = query(
-            session,
-            "SELECT CAST(COUNT(*) AS VARCHAR(20)) FROM PATHS " +
-                    "WHERE VOLUME_ID = $volumeId AND FATHER_ID IS NOT NULL"
-        ).first()[0]!!.toLong()
-        return ObjectCounts(files = files, folders = folders)
+            "WITH RECURSIVE TREE (PATH_ID) AS (" +
+                    "  SELECT PATH_ID FROM PATHS " +
+                    "  WHERE VOLUME_ID = $volumeId AND FATHER_ID IS NULL" +
+                    "  UNION ALL" +
+                    "  SELECT P.PATH_ID FROM PATHS P JOIN TREE T ON P.FATHER_ID = T.PATH_ID" +
+                    ") " +
+                    "SELECT CAST(COUNT(*) AS VARCHAR(20)), " +
+                    "CAST(COUNT(F.PATH_FILE_ID) AS VARCHAR(20)) " +
+                    "FROM TREE T JOIN FILES F ON F.PATH_ID = T.PATH_ID"
+        ).first()
+        val folders = row[1]!!.toLong()
+        return ObjectCounts(files = row[0]!!.toLong() - folders, folders = folders)
     }
 
     /**
