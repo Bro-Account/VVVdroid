@@ -438,6 +438,31 @@ object CatalogDb {
         ).first()[0]!!.toLong()
     }
 
+    /** Files and folders stored in one volume (the details dialog). */
+    data class ObjectCounts(val files: Long, val folders: Long)
+
+    /**
+     * Counts the objects of [volumeId]: plain files plus real folders.
+     * Root PATHS rows (no father) are the volume's synthetic roots, not
+     * folders inside it, so they are excluded. Folder rows in FILES point at
+     * their own PATHS entry (PATH_FILE_ID), so only real files are counted.
+     */
+    fun objectCounts(session: CatalogSession, volumeId: Long): ObjectCounts {
+        requireCurrent(session)
+        val files = query(
+            session,
+            "SELECT CAST(COUNT(*) AS VARCHAR(20)) FROM FILES " +
+                    "WHERE PATH_FILE_ID IS NULL AND PATH_ID IN " +
+                    "(SELECT PATH_ID FROM PATHS WHERE VOLUME_ID = $volumeId)"
+        ).first()[0]!!.toLong()
+        val folders = query(
+            session,
+            "SELECT CAST(COUNT(*) AS VARCHAR(20)) FROM PATHS " +
+                    "WHERE VOLUME_ID = $volumeId AND FATHER_ID IS NOT NULL"
+        ).first()[0]!!.toLong()
+        return ObjectCounts(files = files, folders = folders)
+    }
+
     /**
      * Contents of one folder: sub-folders first, then files.
      *

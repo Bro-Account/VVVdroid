@@ -57,6 +57,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
@@ -561,6 +562,12 @@ private fun formatSize(bytes: Long): String {
     return String.format(Locale.getDefault(), "%.1f %s", value, units[unit])
 }
 
+/** "1,234 files" / "1 folder": locale-grouped count with a plural. */
+private fun countLabel(count: Long, singular: String): String {
+    val number = String.format(Locale.getDefault(), "%,d", count)
+    return "$number $singular" + if (count == 1L) "" else "s"
+}
+
 /** Track length as m:ss or h:mm:ss, matching the desktop's compact display. */
 private fun formatDuration(seconds: Int): String {
     val s = seconds.coerceAtLeast(0)
@@ -612,12 +619,23 @@ private fun StorageAccessWarning(
     )
 }
 
-/** "cataloged <date> · updated <date>" for a volume card, or "". */
-private fun volumeDatesLine(volume: CatalogDb.Volume): String = buildString {
-    volume.catalogDate?.let { append("cataloged $it") }
-    if (!volume.lastUpdateDate.isNullOrBlank()) {
-        if (isNotEmpty()) append(" · ")
-        append("updated " + volume.lastUpdateDate)
+/** Catalog/update dates of a volume, one per row: the label column sizes
+ *  itself to the widest label so both timestamps start at the same x. */
+@Composable
+private fun VolumeDateRows(volume: CatalogDb.Volume, fontSize: TextUnit = TextUnit.Unspecified) {
+    val catalogDate = volume.catalogDate?.takeIf { it.isNotBlank() }
+    val updateDate = volume.lastUpdateDate?.takeIf { it.isNotBlank() }
+    if (catalogDate == null && updateDate == null) return
+    Row {
+        Column(Modifier.width(IntrinsicSize.Max)) {
+            if (catalogDate != null) Text("cataloged", fontSize = fontSize)
+            if (updateDate != null) Text("updated", fontSize = fontSize)
+        }
+        Spacer(Modifier.width(8.dp))
+        Column {
+            if (catalogDate != null) Text(catalogDate, fontSize = fontSize)
+            if (updateDate != null) Text(updateDate, fontSize = fontSize)
+        }
     }
 }
 
@@ -640,9 +658,27 @@ private fun volumeSpaceLine(volume: CatalogDb.Volume): String = buildString {
 @Composable
 private fun VolumeDetailsDialog(
     volume: CatalogDb.Volume,
+    session: CatalogDb.CatalogSession?,
     onDismiss: () -> Unit,
     onUpdateVolume: () -> Unit,
 ) {
+    // Object counts are a full scan per volume, so they are loaded only
+    // while this dialog is open, off the UI thread.
+    var counts by remember(volume.id) { mutableStateOf<CatalogDb.ObjectCounts?>(null) }
+    var countsFailed by remember(volume.id) { mutableStateOf(false) }
+    LaunchedEffect(volume.id, session) {
+        val open = session ?: return@LaunchedEffect
+        countsFailed = false
+        try {
+            counts = withContext(CatalogDb.dispatcher) {
+                CatalogDb.objectCounts(open, volume.id)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            countsFailed = true
+        }
+    }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(volume.name) },
@@ -654,25 +690,19 @@ private fun VolumeDetailsDialog(
                 verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 volume.physicalPath?.let { Text("Path: $it") }
-                // One date per line; the label column sizes itself to the
-                // widest label so both timestamps start at the same x.
-                val catalogDate = volume.catalogDate?.takeIf { it.isNotBlank() }
-                val updateDate = volume.lastUpdateDate?.takeIf { it.isNotBlank() }
-                if (catalogDate != null || updateDate != null) {
-                    Row {
-                        Column(Modifier.width(IntrinsicSize.Max)) {
-                            if (catalogDate != null) Text("cataloged")
-                            if (updateDate != null) Text("updated")
-                        }
-                        Spacer(Modifier.width(8.dp))
-                        Column {
-                            if (catalogDate != null) Text(catalogDate)
-                            if (updateDate != null) Text(updateDate)
-                        }
-                    }
-                }
+                VolumeDateRows(volume)
                 val space = volumeSpaceLine(volume)
                 if (space.isNotEmpty()) Text(space)
+                val objects = counts
+                when {
+                    objects != null -> Text(
+                        "Objects: " +
+                                countLabel(objects.files, "file") + " · " +
+                                countLabel(objects.folders, "folder")
+                    )
+                    countsFailed -> Text("Object counts unavailable.", fontSize = 12.sp)
+                    session != null -> Text("Counting objects…", fontSize = 12.sp)
+                }
                 volume.description?.takeIf { it.isNotBlank() }?.let { Text(it) }
             }
         },
@@ -1228,6 +1258,7 @@ private fun TabletCatalogLayout(
     status: String,
     hasStorageAccess: Boolean,
     volumes: List<CatalogDb.Volume>,
+    session: CatalogDb.CatalogSession?,
     crumbs: List<Crumb>,
     entries: List<CatalogDb.Entry>,
     entriesLoading: Boolean,
@@ -1576,6 +1607,7 @@ private fun TabletCatalogLayout(
     volumeInfo?.let { volume ->
         VolumeDetailsDialog(
             volume = volume,
+            session = session,
             onDismiss = { volumeInfo = null },
             onUpdateVolume = {
                 volumeInfo = null
@@ -1664,6 +1696,19 @@ private fun App(
         mutableStateOf(serverPrefs.getBoolean("savePassword", true))
     }
     var serverError by remember { mutableStateOf<String?>(null) }
+    // "Test" attaches once with the entered credentials and closes again.
+    // [serverTestSeq] invalidates a result that arrives after the fields
+    // changed (the native attach itself cannot be cancelled).
+    var serverTesting by remember { mutableStateOf(false) }
+    var serverTestMessage by remember { mutableStateOf<String?>(null) }
+    var serverTestSeq by remember { mutableStateOf(0) }
+
+    fun serverFieldChanged() {
+        serverTestSeq++
+        serverTesting = false
+        serverTestMessage = null
+        serverError = null
+    }
 
     // browse state: one crumb per screen depth
     var crumbs by remember { mutableStateOf<List<Crumb>>(emptyList()) }
@@ -2383,6 +2428,16 @@ private fun App(
         }
     }
 
+    /** Opens the server dialog with a clean test/error state. A probe still
+     *  running from an earlier dialog is invalidated (its result is dropped). */
+    fun openServerDialog() {
+        serverTestSeq++
+        serverTesting = false
+        serverTestMessage = null
+        serverError = null
+        serverDialogOpen = true
+    }
+
     fun openServerFromDialog() {
         val host = serverHost.trim()
         val database = serverDatabase.trim()
@@ -2401,6 +2456,60 @@ private fun App(
         serverError = null
         serverDialogOpen = false
         openServerTarget(target)
+    }
+
+    /** Probes the entered connection: a real authenticated attach, closed
+     *  again right away. Reports the schema version and the server-side
+     *  read-only state, or the engine's error. */
+    fun testServerConnection() {
+        val host = serverHost.trim()
+        val database = serverDatabase.trim()
+        if (host.isBlank() || database.isBlank()) {
+            serverError = "Server and database are required."
+            return
+        }
+        val target = CatalogTarget.Server(
+            host = host,
+            port = serverPort.trim().takeIf { it.isNotEmpty() },
+            database = database,
+            user = serverUser.trim().ifBlank { "SYSDBA" },
+            password = serverPassword,
+        )
+        val seq = ++serverTestSeq
+        serverTesting = true
+        serverError = null
+        serverTestMessage = null
+        val fbHome = try {
+            ensureFirebirdHome(activity)
+        } catch (e: Throwable) {
+            serverTesting = false
+            serverError = "Connection test failed: ${e.message}"
+            return
+        }
+        CatalogDb.openCatalogAsync(target, fbHome) { result ->
+            activity.runOnUiThread {
+                if (seq != serverTestSeq) {
+                    // Fields changed while the attach was running: drop it.
+                    if (result is CatalogDb.OpenResult.Success) {
+                        CatalogDb.closeCatalogAsync(result.catalog.session)
+                    }
+                    return@runOnUiThread
+                }
+                serverTesting = false
+                when (result) {
+                    is CatalogDb.OpenResult.Success -> {
+                        val opened = result.catalog
+                        serverTestMessage = "Connection OK: schema ${opened.version}, " +
+                                (if (opened.readOnly) "read-only" else "read-write") +
+                                " on the server."
+                        CatalogDb.closeCatalogAsync(opened.session)
+                    }
+                    is CatalogDb.OpenResult.Failure -> {
+                        serverError = "Connection failed: ${result.error.message}"
+                    }
+                }
+            }
+        }
     }
 
     /** Re-flags an unflagged catalog read-only (repair after an interrupted
@@ -2678,7 +2787,7 @@ private fun App(
             )
             // Without a remembered password the dialog opens prefilled.
             if (serverPassword.isNotBlank()) openServerTarget(target)
-            else serverDialogOpen = true
+            else openServerDialog()
         } else if (item.path != null) {
             dbPath = item.path
             startOpen(item.path, MainActivity.MODE_AUTO)
@@ -3042,6 +3151,7 @@ private fun App(
                     status = status,
                     hasStorageAccess = hasAllFiles,
                     volumes = volumes,
+                    session = handle,
                     crumbs = crumbs,
                     entries = entries,
                     entriesLoading = entriesLoading,
@@ -3148,10 +3258,7 @@ private fun App(
                             ) { Text("New catalog…") }
                             TextButton(
                                 enabled = !copying && !opening,
-                                onClick = {
-                                    serverError = null
-                                    serverDialogOpen = true
-                                },
+                                onClick = { openServerDialog() },
                             ) { Text("Server catalog…") }
                         }
 
@@ -3462,8 +3569,7 @@ private fun App(
                                     Column(Modifier.padding(12.dp)) {
                                         Text(v.name, fontWeight = FontWeight.Bold)
                                         v.physicalPath?.let { Text(it, fontSize = 13.sp) }
-                                        val meta = volumeDatesLine(v)
-                                        if (meta.isNotEmpty()) Text(meta, fontSize = 12.sp)
+                                        VolumeDateRows(v, fontSize = 12.sp)
                                         val spaceMeta = volumeSpaceLine(v)
                                         if (spaceMeta.isNotEmpty()) {
                                             Text(spaceMeta, fontSize = 12.sp)
@@ -3805,6 +3911,7 @@ private fun App(
             phoneVolumeInfo?.let { v ->
                 VolumeDetailsDialog(
                     volume = v,
+                    session = handle,
                     onDismiss = { phoneVolumeInfo = null },
                     onUpdateVolume = {
                         phoneVolumeInfo = null
@@ -3889,12 +3996,15 @@ private fun App(
                     password = serverPassword,
                     savePassword = serverSavePassword,
                     error = serverError,
-                    onHostChange = { serverHost = it },
-                    onPortChange = { serverPort = it },
-                    onDatabaseChange = { serverDatabase = it },
-                    onUserChange = { serverUser = it },
-                    onPasswordChange = { serverPassword = it },
+                    testing = serverTesting,
+                    testMessage = serverTestMessage,
+                    onHostChange = { serverHost = it; serverFieldChanged() },
+                    onPortChange = { serverPort = it; serverFieldChanged() },
+                    onDatabaseChange = { serverDatabase = it; serverFieldChanged() },
+                    onUserChange = { serverUser = it; serverFieldChanged() },
+                    onPasswordChange = { serverPassword = it; serverFieldChanged() },
                     onSavePasswordChange = { serverSavePassword = it },
+                    onTest = { testServerConnection() },
                     onOpen = { openServerFromDialog() },
                     onDismiss = { serverDialogOpen = false },
                 )
@@ -3915,12 +4025,15 @@ private fun ServerCatalogDialog(
     password: String,
     savePassword: Boolean,
     error: String?,
+    testing: Boolean,
+    testMessage: String?,
     onHostChange: (String) -> Unit,
     onPortChange: (String) -> Unit,
     onDatabaseChange: (String) -> Unit,
     onUserChange: (String) -> Unit,
     onPasswordChange: (String) -> Unit,
     onSavePasswordChange: (Boolean) -> Unit,
+    onTest: () -> Unit,
     onOpen: () -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -3981,13 +4094,24 @@ private fun ServerCatalogDialog(
                 error?.let {
                     Text(it, color = MaterialTheme.colorScheme.error, fontSize = 12.sp)
                 }
+                if (testing) {
+                    Text("Testing connection…", fontSize = 12.sp)
+                } else {
+                    testMessage?.let { Text(it, fontSize = 12.sp) }
+                }
             }
         },
         confirmButton = {
-            Button(
-                enabled = host.isNotBlank() && database.isNotBlank(),
-                onClick = onOpen,
-            ) { Text("Open") }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                TextButton(
+                    enabled = host.isNotBlank() && database.isNotBlank() && !testing,
+                    onClick = onTest,
+                ) { Text("Test") }
+                Button(
+                    enabled = host.isNotBlank() && database.isNotBlank() && !testing,
+                    onClick = onOpen,
+                ) { Text("Open") }
+            }
         },
         dismissButton = {
             TextButton(onClick = onDismiss) { Text("Cancel") }
