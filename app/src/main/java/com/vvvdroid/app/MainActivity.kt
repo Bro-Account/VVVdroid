@@ -2363,8 +2363,11 @@ private fun App(
                         catalogName = target.displayName
                         volumes = opened.volumes
                         status = "Open (server). Schema version ${opened.version}." +
-                                if (opened.readOnly) "" else
+                                if (opened.readOnly) {
+                                    " The catalog is read-only on the server."
+                                } else {
                                     " The catalog is read-write on the server."
+                                }
                         recordServerRecent(target)
                     }
                     is CatalogDb.OpenResult.Failure -> {

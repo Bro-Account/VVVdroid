@@ -4,8 +4,10 @@
 <data-extraction-rules>
     <cloud-backup>
         <exclude domain="file" path="catalogs/" />
+        <exclude domain="sharedpref" path="server_connection.xml" />
     </cloud-backup>
     <device-transfer>
         <exclude domain="file" path="catalogs/" />
+        <exclude domain="sharedpref" path="server_connection.xml" />
     </device-transfer>
 </data-extraction-rules>

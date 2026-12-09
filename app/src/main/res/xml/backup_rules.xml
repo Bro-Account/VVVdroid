@@ -4,4 +4,6 @@
      deleted on close; this only covers copies left by an unclean exit. -->
 <full-backup-content>
     <exclude domain="file" path="catalogs/" />
+    <!-- remembered server connection incl. the optional password -->
+    <exclude domain="sharedpref" path="server_connection.xml" />
 </full-backup-content>
