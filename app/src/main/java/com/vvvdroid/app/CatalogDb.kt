@@ -141,7 +141,7 @@ object CatalogDb {
      * private copy safely until a retry succeeds.
      */
     fun openCatalogAsync(
-        dbPath: String,
+        target: CatalogTarget,
         firebirdHome: String,
         privateCopyPath: String? = null,
         onOpened: (OpenResult) -> Unit,
@@ -157,7 +157,14 @@ object CatalogDb {
                         nativeCleanupPending = true,
                     )
                 } else {
-                    val nativeHandle = openCatalog(dbPath, firebirdHome, ATTACH_PLAIN)
+                    val nativeHandle = when (target) {
+                        is CatalogTarget.Local ->
+                            openCatalog(target.path, firebirdHome, ATTACH_PLAIN)
+                        is CatalogTarget.Server -> openServerCatalog(
+                            target.connectionString, firebirdHome,
+                            target.user, target.password,
+                        )
+                    }
                     val session = CatalogSession(nativeHandle)
                     val current = OwnedCatalog(session, privateCopyPath)
                     owned = current
@@ -229,6 +236,15 @@ object CatalogDb {
      * read-only flag as part of the attach, needing exclusive access.
      */
     external fun openCatalog(dbPath: String, firebirdHome: String, attachMode: Int): Long
+
+    /** Attaches a remote catalog with credentials (plain attach: the
+     *  read-only-mode DPB item is never sent to a server). */
+    external fun openServerCatalog(
+        connectionString: String,
+        firebirdHome: String,
+        user: String,
+        password: String,
+    ): Long
 
     /** Plain attach: the header's read-only flag governs (viewing only). */
     const val ATTACH_PLAIN = 0

@@ -361,9 +361,8 @@ extern "C" {
 //       fails with "in use") — the scanner's RO->RW flip;
 //   2 = force read-only: restores the flag after a scan (RW->RO).
 // ---------------------------------------------------------------------------
-JNIEXPORT jlong JNICALL
-Java_com_vvvdroid_app_CatalogDb_openCatalog(JNIEnv* env, jclass, jstring jDbPath,
-                                            jstring jFirebirdHome, jint jAttachMode) {
+static jlong attachCatalog(JNIEnv* env, jstring jDbPath, jstring jFirebirdHome,
+                           jint jAttachMode, const char* user, const char* password) {
     const char* dbPath = env->GetStringUTFChars(jDbPath, nullptr);
     const char* fbHome = env->GetStringUTFChars(jFirebirdHome, nullptr);
 
@@ -385,7 +384,13 @@ Java_com_vvvdroid_app_CatalogDb_openCatalog(JNIEnv* env, jclass, jstring jDbPath
     *p++ = isc_dpb_version1;
     putDpbItem(p, isc_dpb_utf8_filename, "\x01", 1);
     putDpbItem(p, isc_dpb_lc_ctype, "UTF8", 4);
-    putDpbItem(p, isc_dpb_user_name, "SYSDBA", 6);
+    putDpbItem(p, isc_dpb_user_name, user,
+               static_cast<unsigned char>(strlen(user)));
+    // Embedded attaches need no password; a server does.
+    if (password != nullptr && password[0] != '\0') {
+        putDpbItem(p, isc_dpb_password, password,
+                   static_cast<unsigned char>(strlen(password)));
+    }
     // The mode flip travels in the attach DPB (same mechanism as the
     // desktop's CFirebirdDB::SetReadOnly -> ibpp database.cpp): the engine
     // rewrites the header flag as part of the attach, which is why it needs
@@ -418,6 +423,27 @@ Java_com_vvvdroid_app_CatalogDb_openCatalog(JNIEnv* env, jclass, jstring jDbPath
     env->ReleaseStringUTFChars(jDbPath, dbPath);
     env->ReleaseStringUTFChars(jFirebirdHome, fbHome);
     return static_cast<jlong>(reinterpret_cast<intptr_t>(h));
+}
+
+JNIEXPORT jlong JNICALL
+Java_com_vvvdroid_app_CatalogDb_openCatalog(JNIEnv* env, jclass, jstring jDbPath,
+                                            jstring jFirebirdHome, jint jAttachMode) {
+    return attachCatalog(env, jDbPath, jFirebirdHome, jAttachMode, "SYSDBA", nullptr);
+}
+
+// A remote catalog: plain attach (never the read-only-mode DPB item - the
+// flag belongs to the server's database, not to one client) with the
+// user's credentials. The connection string is "<host>[/<port>]:<db>".
+JNIEXPORT jlong JNICALL
+Java_com_vvvdroid_app_CatalogDb_openServerCatalog(JNIEnv* env, jclass, jstring jDbPath,
+                                                  jstring jFirebirdHome, jstring jUser,
+                                                  jstring jPassword) {
+    const char* user = env->GetStringUTFChars(jUser, nullptr);
+    const char* password = env->GetStringUTFChars(jPassword, nullptr);
+    jlong result = attachCatalog(env, jDbPath, jFirebirdHome, 0, user, password);
+    env->ReleaseStringUTFChars(jUser, user);
+    env->ReleaseStringUTFChars(jPassword, password);
+    return result;
 }
 
 JNIEXPORT jstring JNICALL

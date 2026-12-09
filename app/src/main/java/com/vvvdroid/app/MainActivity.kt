@@ -54,6 +54,7 @@ import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -169,17 +170,34 @@ private enum class SearchScope { ALL, VOLUME, FOLDER }
  *  to be copied into app storage before Firebird can open it. */
 private class StreamSource(val uri: Uri, val name: String, val size: Long?)
 
-/** One entry in the local recent-catalog history. Exactly one of [path] and
- *  [uri] is set: real files use a path, stream-only providers use a URI. */
+/** One entry in the recent-catalog history: a local file ([path]), a
+ *  stream-only provider ([uri]) or a server connection (the server fields;
+ *  the password only when the user chose to remember it). */
 private data class RecentCatalog(
     val path: String?,
     val uri: String?,
     val name: String,
     val lastOpened: Long,
-)
+    val serverHost: String? = null,
+    val serverPort: String? = null,
+    val serverDatabase: String? = null,
+    val serverUser: String? = null,
+    val serverPassword: String? = null,
+) {
+    val isServer: Boolean get() = serverHost != null && serverDatabase != null
+    val serverKey: String?
+        get() = if (isServer) {
+            "server:$serverHost/${serverPort.orEmpty()}:$serverDatabase"
+        } else null
+    val location: String
+        get() = path ?: uri ?: if (isServer) {
+            "$serverHost${serverPort?.takeIf { it.isNotBlank() }?.let { "/$it" } ?: ""}:$serverDatabase"
+        } else ""
+}
 
 private const val MAX_RECENT_CATALOGS = 5
 private const val RECENT_PREFS = "recent_catalogs"
+private const val SERVER_PREFS = "server_connection"
 private const val SETTINGS_PREFS = "settings"
 
 /** App asset holding the pristine empty schema-25 catalog (see
@@ -203,8 +221,14 @@ private fun loadRecent(prefs: SharedPreferences): List<RecentCatalog> {
                         ?: "Catalog"
                 },
                 lastOpened = obj.optLong("lastOpened"),
+                serverHost = obj.optString("serverHost").takeIf { it.isNotBlank() },
+                serverPort = obj.optString("serverPort").takeIf { it.isNotBlank() },
+                serverDatabase = obj.optString("serverDatabase").takeIf { it.isNotBlank() },
+                serverUser = obj.optString("serverUser").takeIf { it.isNotBlank() },
+                serverPassword = obj.optString("serverPassword").takeIf { it.isNotBlank() },
             )
-        }.filter { it.path != null || it.uri != null }.take(MAX_RECENT_CATALOGS)
+        }.filter { it.path != null || it.uri != null || it.isServer }
+            .take(MAX_RECENT_CATALOGS)
     } catch (_: Exception) {
         emptyList()
     }
@@ -219,6 +243,11 @@ private fun saveRecent(prefs: SharedPreferences, entries: List<RecentCatalog>) {
                 .put("uri", entry.uri ?: "")
                 .put("name", entry.name)
                 .put("lastOpened", entry.lastOpened)
+                .put("serverHost", entry.serverHost ?: "")
+                .put("serverPort", entry.serverPort ?: "")
+                .put("serverDatabase", entry.serverDatabase ?: "")
+                .put("serverUser", entry.serverUser ?: "")
+                .put("serverPassword", entry.serverPassword ?: "")
         )
     }
     prefs.edit().putString("entries", array.toString()).apply()
@@ -1606,6 +1635,27 @@ private fun App(
     // provider streams (there is no file path).
     var catalogPathLine by remember { mutableStateOf<String?>(null) }
 
+    // Remote (server) catalog: the connection the open session uses and the
+    // dialog's fields, prefilled from the last connection.
+    var serverConnection by remember { mutableStateOf<CatalogTarget.Server?>(null) }
+    var serverDialogOpen by remember { mutableStateOf(false) }
+    val serverPrefs = remember {
+        activity.getSharedPreferences(SERVER_PREFS, Context.MODE_PRIVATE)
+    }
+    var serverHost by remember { mutableStateOf(serverPrefs.getString("host", "").orEmpty()) }
+    var serverPort by remember { mutableStateOf(serverPrefs.getString("port", "3050").orEmpty()) }
+    var serverDatabase by remember {
+        mutableStateOf(serverPrefs.getString("database", "").orEmpty())
+    }
+    var serverUser by remember { mutableStateOf(serverPrefs.getString("user", "SYSDBA").orEmpty()) }
+    var serverPassword by remember {
+        mutableStateOf(serverPrefs.getString("password", "").orEmpty())
+    }
+    var serverSavePassword by remember {
+        mutableStateOf(serverPrefs.getBoolean("savePassword", true))
+    }
+    var serverError by remember { mutableStateOf<String?>(null) }
+
     // browse state: one crumb per screen depth
     var crumbs by remember { mutableStateOf<List<Crumb>>(emptyList()) }
     var entries by remember { mutableStateOf<List<CatalogDb.Entry>>(emptyList()) }
@@ -1864,6 +1914,26 @@ private fun App(
         if (path != null) dbPath = path
     }
 
+    /** Same for a server connection: the entry reconnects directly when the
+     *  password was remembered, otherwise it reopens the prefilled dialog. */
+    fun recordServerRecent(target: CatalogTarget.Server) {
+        val entry = RecentCatalog(
+            path = null,
+            uri = null,
+            name = target.displayName,
+            lastOpened = System.currentTimeMillis(),
+            serverHost = target.host,
+            serverPort = target.port,
+            serverDatabase = target.database,
+            serverUser = target.user,
+            serverPassword = if (serverSavePassword) target.password else "",
+        )
+        val updated = (listOf(entry) + recent.filter { it.serverKey != entry.serverKey })
+            .take(MAX_RECENT_CATALOGS)
+        recent = updated
+        saveRecent(recentPrefs, updated)
+    }
+
     /**
      * Invalidates the UI handle immediately, then detaches on the database
      * worker. A native query already in progress finishes before detach; the
@@ -1878,6 +1948,7 @@ private fun App(
         handle = null
         openCopyPath = null
         catalogPathLine = null
+        serverConnection = null
         catalogName = ""
         opening = false
         volumes = emptyList()
@@ -1932,7 +2003,7 @@ private fun App(
         // already be waiting for the new handle and must survive completion.
         resetBrowse()
         CatalogDb.openCatalogAsync(
-            path,
+            CatalogTarget.Local(path),
             fbHome,
             privateCopyPath = if (privateCopy) path else null,
         ) { result ->
@@ -2230,6 +2301,93 @@ private fun App(
         rwPromptPath = path
     }
 
+    /** Persists the last server connection; the password only when the
+     *  user chose to remember it. */
+    fun rememberServerConnection(target: CatalogTarget.Server) {
+        serverPrefs.edit()
+            .putString("host", target.host)
+            .putString("port", target.port.orEmpty())
+            .putString("database", target.database)
+            .putString("user", target.user)
+            .putString("password", if (serverSavePassword) target.password else "")
+            .putBoolean("savePassword", serverSavePassword)
+            .apply()
+    }
+
+    /** Opens a remote catalog. The local-only steps (header checks, RW
+     *  prompt, private copy, file-identity guard) do not apply: the server
+     *  owns the file. */
+    fun openServerTarget(target: CatalogTarget.Server) {
+        val generation = ++openGeneration
+        opening = true
+        status = "Connecting to ${target.connectionString}…"
+        resetBrowse()
+        val fbHome = try {
+            ensureFirebirdHome(activity)
+        } catch (e: Throwable) {
+            opening = false
+            status = "Open failed: ${e.message}"
+            return
+        }
+        CatalogDb.openCatalogAsync(target, fbHome) { result ->
+            activity.runOnUiThread {
+                val stale = generation != openGeneration ||
+                        activity.isFinishing || activity.isDestroyed
+                if (stale) {
+                    if (result is CatalogDb.OpenResult.Success) {
+                        CatalogDb.closeCatalogAsync(result.catalog.session)
+                    }
+                    return@runOnUiThread
+                }
+                opening = false
+                when (result) {
+                    is CatalogDb.OpenResult.Success -> {
+                        val opened = result.catalog
+                        handle = opened.session
+                        openCopyPath = null
+                        serverConnection = target
+                        dbPath = ""
+                        catalogPathLine = target.connectionString
+                        catalogName = target.displayName
+                        volumes = opened.volumes
+                        status = "Open (server). Schema version ${opened.version}." +
+                                if (opened.readOnly) "" else
+                                    " The catalog is read-write on the server."
+                        recordServerRecent(target)
+                    }
+                    is CatalogDb.OpenResult.Failure -> {
+                        handle = null
+                        openCopyPath = null
+                        catalogPathLine = null
+                        catalogName = ""
+                        volumes = emptyList()
+                        status = "Open failed: ${result.error.message}"
+                    }
+                }
+            }
+        }
+    }
+
+    fun openServerFromDialog() {
+        val host = serverHost.trim()
+        val database = serverDatabase.trim()
+        if (host.isBlank() || database.isBlank()) {
+            serverError = "Server and database are required."
+            return
+        }
+        val target = CatalogTarget.Server(
+            host = host,
+            port = serverPort.trim().takeIf { it.isNotEmpty() },
+            database = database,
+            user = serverUser.trim().ifBlank { "SYSDBA" },
+            password = serverPassword,
+        )
+        rememberServerConnection(target)
+        serverError = null
+        serverDialogOpen = false
+        openServerTarget(target)
+    }
+
     /** Re-flags an unflagged catalog read-only (repair after an interrupted
      *  scan or a killed process), then re-opens it through the normal path. */
     fun restoreReadOnlyFlag(path: String) {
@@ -2265,6 +2423,10 @@ private fun App(
     // ---- cataloging (0.8-dev round) -------------------------------------
 
     fun openScanDialogForNew() {
+        if (serverConnection != null) {
+            status = "Scanning into server catalogs is not available yet."
+            return
+        }
         scanUpdateVolume = null
         scanFolderPath = ""
         scanVolumeName = ""
@@ -2273,6 +2435,10 @@ private fun App(
     }
 
     fun openScanDialogForUpdate(volume: CatalogDb.Volume) {
+        if (serverConnection != null) {
+            status = "Scanning into server catalogs is not available yet."
+            return
+        }
         scanUpdateVolume = volume
         scanFolderPath = volume.physicalPath.orEmpty()
         scanVolumeName = volume.name
@@ -2287,6 +2453,11 @@ private fun App(
     }
 
     fun startScan() {
+        if (serverConnection != null) {
+            scanDialogOpen = false
+            scanOutcome = "Scanning into server catalogs is not available yet."
+            return
+        }
         val targetVolume = scanUpdateVolume
         val folder = scanFolderPath.trim()
         val name = scanVolumeName.trim()
@@ -2478,7 +2649,23 @@ private fun App(
     }
 
     fun openRecent(item: RecentCatalog) {
-        if (item.path != null) {
+        if (item.isServer) {
+            serverHost = item.serverHost.orEmpty()
+            serverPort = item.serverPort.orEmpty()
+            serverDatabase = item.serverDatabase.orEmpty()
+            serverUser = item.serverUser.orEmpty()
+            serverPassword = item.serverPassword.orEmpty()
+            val target = CatalogTarget.Server(
+                host = serverHost,
+                port = serverPort.takeIf { it.isNotBlank() },
+                database = serverDatabase,
+                user = serverUser,
+                password = serverPassword,
+            )
+            // Without a remembered password the dialog opens prefilled.
+            if (serverPassword.isNotBlank()) openServerTarget(target)
+            else serverDialogOpen = true
+        } else if (item.path != null) {
             dbPath = item.path
             startOpen(item.path, MainActivity.MODE_AUTO)
         } else if (item.uri != null) {
@@ -2940,10 +3127,19 @@ private fun App(
                             ) { Text("Open") }
                         }
 
-                        TextButton(
-                            enabled = !copying && !opening,
-                            onClick = { createDialogOpen = true },
-                        ) { Text("New catalog…") }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            TextButton(
+                                enabled = !copying && !opening,
+                                onClick = { createDialogOpen = true },
+                            ) { Text("New catalog…") }
+                            TextButton(
+                                enabled = !copying && !opening,
+                                onClick = {
+                                    serverError = null
+                                    serverDialogOpen = true
+                                },
+                            ) { Text("Server catalog…") }
+                        }
 
                         if (opening) {
                             LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
@@ -2988,7 +3184,7 @@ private fun App(
                                     Column(Modifier.padding(12.dp)) {
                                         Text(item.name, fontWeight = FontWeight.SemiBold)
                                         Text(
-                                            item.path ?: item.uri.orEmpty(),
+                                            item.location,
                                             fontSize = 12.sp,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
@@ -3668,7 +3864,118 @@ private fun App(
                     onDismiss = { createBrowseOpen = false },
                 )
             }
+
+            if (serverDialogOpen) {
+                ServerCatalogDialog(
+                    host = serverHost,
+                    port = serverPort,
+                    database = serverDatabase,
+                    user = serverUser,
+                    password = serverPassword,
+                    savePassword = serverSavePassword,
+                    error = serverError,
+                    onHostChange = { serverHost = it },
+                    onPortChange = { serverPort = it },
+                    onDatabaseChange = { serverDatabase = it },
+                    onUserChange = { serverUser = it },
+                    onPasswordChange = { serverPassword = it },
+                    onSavePasswordChange = { serverSavePassword = it },
+                    onOpen = { openServerFromDialog() },
+                    onDismiss = { serverDialogOpen = false },
+                )
+            }
             }
         }
     }
+}
+
+/** Connection dialog for a remote catalog: Firebird server, database,
+ *  credentials and the last connection prefilled. */
+@Composable
+private fun ServerCatalogDialog(
+    host: String,
+    port: String,
+    database: String,
+    user: String,
+    password: String,
+    savePassword: Boolean,
+    error: String?,
+    onHostChange: (String) -> Unit,
+    onPortChange: (String) -> Unit,
+    onDatabaseChange: (String) -> Unit,
+    onUserChange: (String) -> Unit,
+    onPasswordChange: (String) -> Unit,
+    onSavePasswordChange: (Boolean) -> Unit,
+    onOpen: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Server catalog") },
+        text = {
+            Column(
+                modifier = Modifier
+                    .heightIn(max = 480.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                OutlinedTextField(
+                    value = host,
+                    onValueChange = onHostChange,
+                    label = { Text("Server") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = port,
+                    onValueChange = onPortChange,
+                    label = { Text("Port (default 3050)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = database,
+                    onValueChange = onDatabaseChange,
+                    label = { Text("Database (alias or server path)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = user,
+                    onValueChange = onUserChange,
+                    label = { Text("User") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = password,
+                    onValueChange = onPasswordChange,
+                    label = { Text("Password") },
+                    singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(checked = savePassword, onCheckedChange = onSavePasswordChange)
+                    Text("Remember password", fontSize = 13.sp)
+                }
+                Text(
+                    "The connection is not encrypted unless you tunnel it (VPN/SSH).",
+                    fontSize = 12.sp,
+                )
+                error?.let {
+                    Text(it, color = MaterialTheme.colorScheme.error, fontSize = 12.sp)
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                enabled = host.isNotBlank() && database.isNotBlank(),
+                onClick = onOpen,
+            ) { Text("Open") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        },
+    )
 }
