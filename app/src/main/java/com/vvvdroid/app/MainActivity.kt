@@ -3474,7 +3474,36 @@ private fun App(
                                     modifier = Modifier.weight(1f),
                                     verticalArrangement = Arrangement.spacedBy(6.dp),
                                 ) {
-                                    items(searchHits, key = { "${it.isFolder}:${it.id}" }) { hit ->
+                                    itemsIndexed(
+                                        searchHits,
+                                        key = { _, hit -> "${hit.isFolder}:${hit.id}" },
+                                    ) { index, hit ->
+                                        // The stream is grouped by folder, so a
+                                        // header when the group changes replaces
+                                        // the path repeated on every card.
+                                        val previous = searchHits.getOrNull(index - 1)
+                                        if (previous == null ||
+                                            previous.locationId != hit.locationId
+                                        ) {
+                                            Text(
+                                                buildString {
+                                                    append(
+                                                        hit.volumeName.ifBlank { "volume" }
+                                                    )
+                                                    if (hit.folderPath.isNotBlank()) {
+                                                        append(" / " + hit.folderPath)
+                                                    }
+                                                },
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = MaterialTheme.colorScheme.primary,
+                                                modifier = Modifier.padding(
+                                                    start = 4.dp,
+                                                    top = 6.dp,
+                                                    bottom = 2.dp,
+                                                ),
+                                            )
+                                        }
                                         Card(
                                             modifier = Modifier.fillMaxWidth()
                                                 .clickable {
@@ -3486,15 +3515,6 @@ private fun App(
                                                 Text(
                                                     (if (hit.isFolder) "📁  " else "📄  ") + hit.name,
                                                     fontWeight = FontWeight.SemiBold,
-                                                )
-                                                Text(
-                                                    buildString {
-                                                        append(hit.volumeName.ifBlank { "volume" })
-                                                        if (hit.folderPath.isNotBlank()) {
-                                                            append(" / " + hit.folderPath)
-                                                        }
-                                                    },
-                                                    fontSize = 12.sp,
                                                 )
                                                 val meta = buildString {
                                                     if (hit.isFolder) append("folder")

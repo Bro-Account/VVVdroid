@@ -410,6 +410,7 @@ object CatalogDb {
         val volumeName: String,
         val folderPath: String,
         val isFolder: Boolean = false,
+        val locationId: Long = -1,
     )
 
     /** Tags stored by the desktop catalog scanner in FILES_AUDIO_METADATA. */
@@ -794,6 +795,7 @@ object CatalogDb {
                     paths.folderPath(pathId)
                 },
                 isFolder = isFolder,
+                locationId = row[8]!!.toLong(),
             )
         }
         val next = if (rows.size >= limit) {
