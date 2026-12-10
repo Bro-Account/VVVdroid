@@ -666,11 +666,18 @@ object CatalogDb {
      *  filename radio box (equal / starts with / contains). */
     enum class SearchMode { CONTAINS, STARTS_WITH, EXACT }
 
-    /** Position of one page's last hit in the search order
-     *  (`UPPER(NAME)`, kind, id; kind 0 = file, 1 = folder): the next page
-     *  starts strictly after it. Keyset paging - unlike OFFSET - cannot
-     *  duplicate or skip rows when the catalog changes between requests. */
-    data class SearchKey(val upperName: String, val kind: Int, val id: Long)
+    /** Position of one page's last hit in the search order (volume name,
+     *  location path, `UPPER(NAME)`, kind, id; kind 0 = file, 1 = folder):
+     *  the next page starts strictly after it. Keyset paging - unlike
+     *  OFFSET - cannot duplicate or skip rows when the catalog changes
+     *  between requests. */
+    data class SearchKey(
+        val volumeName: String,
+        val locationId: Long,
+        val upperName: String,
+        val kind: Int,
+        val id: Long,
+    )
 
     /** One search page and, when it was full, the key for the next one. */
     data class SearchPage(val hits: List<SearchHit>, val next: SearchKey?)
@@ -704,9 +711,12 @@ object CatalogDb {
             SearchMode.EXACT -> "UPPER($column) = UPPER('$escaped')"
         }
         val afterClause = after?.let {
+            val volume = it.volumeName.replace("'", "''")
             val name = it.upperName.replace("'", "''")
-            "WHERE (UPPER(Q.NAME) > '$name' OR (UPPER(Q.NAME) = '$name' AND " +
-                    "(Q.KIND > ${it.kind} OR (Q.KIND = ${it.kind} AND Q.ID > ${it.id})))) "
+            "WHERE (VOL_NAME > '$volume' OR (VOL_NAME = '$volume' AND " +
+                    "(LOC_ID > ${it.locationId} OR (LOC_ID = ${it.locationId} AND " +
+                    "(UPPER(NAME) > '$name' OR (UPPER(NAME) = '$name' AND " +
+                    "(KIND > ${it.kind} OR (KIND = ${it.kind} AND ID > ${it.id})))))))) "
         }.orEmpty()
         // Scope: a folder means its whole subtree (a search that missed
         // subfolders would surprise), a volume means every path it owns.
@@ -718,14 +728,13 @@ object CatalogDb {
                     ") "
         } else ""
         val fileScope = when {
-            folderPathId != null -> "AND PATH_ID IN (SELECT PATH_ID FROM SUB) "
-            volumeId != null ->
-                "AND PATH_ID IN (SELECT PATH_ID FROM PATHS WHERE VOLUME_ID = $volumeId) "
+            folderPathId != null -> "AND F.PATH_ID IN (SELECT PATH_ID FROM SUB) "
+            volumeId != null -> "AND P.VOLUME_ID = $volumeId "
             else -> ""
         }
         val folderScope = when {
-            folderPathId != null -> "AND PATH_ID IN (SELECT PATH_ID FROM SUB) "
-            volumeId != null -> "AND VOLUME_ID = $volumeId "
+            folderPathId != null -> "AND P.PATH_ID IN (SELECT PATH_ID FROM SUB) "
+            volumeId != null -> "AND P.VOLUME_ID = $volumeId "
             else -> ""
         }
 
@@ -733,43 +742,52 @@ object CatalogDb {
         // stable across both kinds. FILES carries folder rows too
         // (PATH_FILE_ID points at their PATHS entry), so only plain files are
         // matched; folders come from PATHS, synthetic roots excluded.
+        // LOC_ID is the folder the hit lives in (a folder hit sits in its
+        // parent), so results group by folder: volume name, then folder,
+        // then name. Folder order follows the catalog's depth-first path
+        // order; building full path strings per hit just to sort them would
+        // be far more expensive on a big catalog.
         val rows = query(
             session,
             scopeCte +
                     "SELECT FIRST $limit CAST(ID AS VARCHAR(20)), " +
                     "CAST(NAME AS VARCHAR(1000)), CAST(SIZE AS VARCHAR(20)), " +
                     "CAST(DT AS VARCHAR(32)), EXT, CAST(PATH_ID AS VARCHAR(20)), " +
-                    "CAST(KIND AS VARCHAR(4)), UPPER(NAME) FROM (" +
-                    "SELECT FILE_ID AS ID, FILE_NAME AS NAME, FILE_SIZE AS SIZE, " +
-                    "FILE_DATETIME AS DT, FILE_EXT AS EXT, PATH_ID AS PATH_ID, 0 AS KIND " +
-                    "FROM FILES WHERE PATH_FILE_ID IS NULL " +
-                    "AND ${matchOf("FILE_NAME")} $fileScope" +
+                    "CAST(KIND AS VARCHAR(4)), UPPER(NAME), CAST(LOC_ID AS VARCHAR(20)), " +
+                    "VOL_NAME FROM (" +
+                    "SELECT F.FILE_ID AS ID, F.FILE_NAME AS NAME, F.FILE_SIZE AS SIZE, " +
+                    "F.FILE_DATETIME AS DT, F.FILE_EXT AS EXT, F.PATH_ID AS PATH_ID, " +
+                    "0 AS KIND, F.PATH_ID AS LOC_ID, V.VOLUME_NAME AS VOL_NAME " +
+                    "FROM FILES F JOIN PATHS P ON P.PATH_ID = F.PATH_ID " +
+                    "JOIN VOLUMES V ON V.VOLUME_ID = P.VOLUME_ID " +
+                    "WHERE F.PATH_FILE_ID IS NULL " +
+                    "AND ${matchOf("F.FILE_NAME")} $fileScope" +
                     "UNION ALL " +
-                    "SELECT PATH_ID AS ID, PATH_NAME AS NAME, CAST(NULL AS BIGINT) AS SIZE, " +
-                    "CAST(NULL AS TIMESTAMP) AS DT, CAST(NULL AS VARCHAR(10)) AS EXT, " +
-                    "PATH_ID AS PATH_ID, 1 AS KIND " +
-                    "FROM PATHS WHERE FATHER_ID IS NOT NULL " +
-                    "AND ${matchOf("PATH_NAME")} $folderScope" +
+                    "SELECT P.PATH_ID AS ID, P.PATH_NAME AS NAME, " +
+                    "CAST(NULL AS BIGINT) AS SIZE, CAST(NULL AS TIMESTAMP) AS DT, " +
+                    "CAST(NULL AS VARCHAR(10)) AS EXT, P.PATH_ID AS PATH_ID, 1 AS KIND, " +
+                    "P.FATHER_ID AS LOC_ID, V.VOLUME_NAME AS VOL_NAME " +
+                    "FROM PATHS P JOIN VOLUMES V ON V.VOLUME_ID = P.VOLUME_ID " +
+                    "WHERE P.FATHER_ID IS NOT NULL " +
+                    "AND ${matchOf("P.PATH_NAME")} $folderScope" +
                     ") Q " +
                     afterClause +
-                    "ORDER BY UPPER(NAME), KIND, ID"
+                    "ORDER BY VOL_NAME, LOC_ID, UPPER(NAME), KIND, ID"
         )
         if (rows.isEmpty()) return SearchPage(emptyList(), null)
 
         val paths = PathResolver(session)
-        val volumeNames = volumes(session).associate { it.id to it.name }
 
         val hits = rows.map { row ->
             val pathId = row[5]!!.toLong()
             val isFolder = row[6]?.toIntOrNull() == 1
-            val node = paths.node(pathId)
             SearchHit(
                 id = row[0]!!.toLong(),
                 name = row[1].orEmpty(),
                 size = row[2]?.toLongOrNull(),
                 date = row[3]?.take(19),
                 ext = row[4]?.takeIf { it.isNotBlank() },
-                volumeName = node?.let { volumeNames[it.volumeId] }.orEmpty(),
+                volumeName = row[9].orEmpty(),
                 folderPath = if (isFolder) {
                     paths.parentFolderPath(pathId)
                 } else {
@@ -780,6 +798,8 @@ object CatalogDb {
         }
         val next = if (rows.size >= limit) {
             SearchKey(
+                volumeName = rows.last()[9].orEmpty(),
+                locationId = rows.last()[8]!!.toLong(),
                 upperName = rows.last()[7].orEmpty(),
                 kind = rows.last()[6]?.toIntOrNull() ?: 0,
                 id = rows.last()[0]!!.toLong(),
