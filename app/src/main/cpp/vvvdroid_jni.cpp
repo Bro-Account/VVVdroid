@@ -391,6 +391,13 @@ static jlong attachCatalog(JNIEnv* env, jstring jDbPath, jstring jFirebirdHome,
         putDpbItem(p, isc_dpb_password, password,
                    static_cast<unsigned char>(strlen(password)));
     }
+    // Remote attaches only: fail fast on an unreachable server instead of
+    // waiting for the platform's default TCP timeout.
+    if (password != nullptr) {
+        static const char connectTimeout[] = "15";
+        putDpbItem(p, isc_dpb_connect_timeout, connectTimeout,
+                   sizeof(connectTimeout) - 1);
+    }
     // The mode flip travels in the attach DPB (same mechanism as the
     // desktop's CFirebirdDB::SetReadOnly -> ibpp database.cpp): the engine
     // rewrites the header flag as part of the attach, which is why it needs

@@ -392,9 +392,15 @@ object CatalogDb {
     }
 
     /** One path row, used to rebuild display paths for search results. */
-    data class PathNode(val volumeId: Long, val name: String, val fatherId: Long?)
+    data class PathNode(
+        val id: Long,
+        val volumeId: Long,
+        val name: String,
+        val fatherId: Long?,
+    )
 
-    /** One file found by [search]. */
+    /** One file or folder found by [search]. Folder hits carry [id] = PATH_ID
+     *  and the path of their parent in [folderPath]. */
     data class SearchHit(
         val id: Long,
         val name: String,
@@ -403,6 +409,7 @@ object CatalogDb {
         val ext: String?,
         val volumeName: String,
         val folderPath: String,
+        val isFolder: Boolean = false,
     )
 
     /** Tags stored by the desktop catalog scanner in FILES_AUDIO_METADATA. */
@@ -438,8 +445,8 @@ object CatalogDb {
         ).first()[0]!!.toLong()
     }
 
-    /** Files and folders stored in one volume (the details dialog). */
-    data class ObjectCounts(val files: Long, val folders: Long)
+    /** Files, folders and total file bytes of one volume (the details dialog). */
+    data class ObjectCounts(val files: Long, val folders: Long, val size: Long)
 
     /**
      * Counts the objects of [volumeId]: plain files plus real folders.
@@ -459,11 +466,16 @@ object CatalogDb {
                     "  SELECT P.PATH_ID FROM PATHS P JOIN TREE T ON P.FATHER_ID = T.PATH_ID" +
                     ") " +
                     "SELECT CAST(COUNT(*) AS VARCHAR(20)), " +
-                    "CAST(COUNT(F.PATH_FILE_ID) AS VARCHAR(20)) " +
+                    "CAST(COUNT(F.PATH_FILE_ID) AS VARCHAR(20)), " +
+                    "CAST(COALESCE(SUM(F.FILE_SIZE), 0) AS VARCHAR(20)) " +
                     "FROM TREE T JOIN FILES F ON F.PATH_ID = T.PATH_ID"
         ).first()
         val folders = row[1]!!.toLong()
-        return ObjectCounts(files = row[0]!!.toLong() - folders, folders = folders)
+        return ObjectCounts(
+            files = row[0]!!.toLong() - folders,
+            folders = folders,
+            size = row[2]?.toLongOrNull() ?: 0L,
+        )
     }
 
     /**
@@ -604,6 +616,7 @@ object CatalogDb {
                         "FROM PATHS WHERE PATH_ID = $id"
             ).firstOrNull()?.let { row ->
                 PathNode(
+                    id = id,
                     volumeId = row[1]!!.toLong(),
                     name = row[2].orEmpty(),
                     fatherId = row[3]?.toLongOrNull(),
@@ -624,6 +637,29 @@ object CatalogDb {
             }
             return parts.joinToString(" / ")
         }
+
+        /** The parent's display path: a folder hit's name is the folder itself. */
+        fun parentFolderPath(pathId: Long): String =
+            node(pathId)?.fatherId?.let { folderPath(it) }.orEmpty()
+
+        /** Root first, then each child down to [pathId] (for navigating to a
+         *  search hit). */
+        fun chain(pathId: Long): List<PathNode> {
+            val out = ArrayDeque<PathNode>()
+            var node = node(pathId)
+            var guard = 0
+            while (node != null && guard++ < 1024) {
+                out.addFirst(node)
+                node = node.fatherId?.let { node(it) }
+            }
+            return out.toList()
+        }
+    }
+
+    /** Ancestor chain of [pathId], root first (inclusive), for navigation. */
+    fun pathChain(session: CatalogSession, pathId: Long): List<PathNode> {
+        requireCurrent(session)
+        return PathResolver(session).chain(pathId)
     }
 
     /** How the term is matched against the name, like the desktop's
@@ -631,19 +667,20 @@ object CatalogDb {
     enum class SearchMode { CONTAINS, STARTS_WITH, EXACT }
 
     /** Position of one page's last hit in the search order
-     *  (`UPPER(FILE_NAME)`, `FILE_ID`): the next page starts strictly after
-     *  it. Keyset paging - unlike OFFSET - cannot duplicate or skip rows
-     *  when the catalog changes between requests. */
-    data class SearchKey(val upperName: String, val fileId: Long)
+     *  (`UPPER(NAME)`, kind, id; kind 0 = file, 1 = folder): the next page
+     *  starts strictly after it. Keyset paging - unlike OFFSET - cannot
+     *  duplicate or skip rows when the catalog changes between requests. */
+    data class SearchKey(val upperName: String, val kind: Int, val id: Long)
 
     /** One search page and, when it was full, the key for the next one. */
     data class SearchPage(val hits: List<SearchHit>, val next: SearchKey?)
 
     /**
-     * File-name search across all volumes. [term] is inserted as a SQL string
-     * literal (single quotes doubled), never concatenated unescaped; the
-     * keyset values also come from the engine itself, so its UPPER() is the
-     * one that orders both pages. [after] continues a previous page.
+     * File and folder name search across all volumes. [term] is inserted as a
+     * SQL string literal (single quotes doubled), never concatenated
+     * unescaped; the keyset values also come from the engine itself, so its
+     * UPPER() is the one that orders both pages. [after] continues a previous
+     * page.
      */
     fun search(
         session: CatalogSession,
@@ -661,15 +698,15 @@ object CatalogDb {
         // All modes compare the engine's UPPER() with the escaped literal;
         // CONTAINING treats % and _ literally, STARTS WITH and = do so by
         // nature - no wildcard escaping needed anywhere.
-        val match = when (mode) {
-            SearchMode.CONTAINS -> "UPPER(FILE_NAME) CONTAINING UPPER('$escaped')"
-            SearchMode.STARTS_WITH -> "UPPER(FILE_NAME) STARTING WITH UPPER('$escaped')"
-            SearchMode.EXACT -> "UPPER(FILE_NAME) = UPPER('$escaped')"
+        fun matchOf(column: String): String = when (mode) {
+            SearchMode.CONTAINS -> "UPPER($column) CONTAINING UPPER('$escaped')"
+            SearchMode.STARTS_WITH -> "UPPER($column) STARTING WITH UPPER('$escaped')"
+            SearchMode.EXACT -> "UPPER($column) = UPPER('$escaped')"
         }
         val afterClause = after?.let {
             val name = it.upperName.replace("'", "''")
-            "AND (UPPER(FILE_NAME) > '$name' OR " +
-                    "(UPPER(FILE_NAME) = '$name' AND FILE_ID > ${it.fileId})) "
+            "WHERE (UPPER(Q.NAME) > '$name' OR (UPPER(Q.NAME) = '$name' AND " +
+                    "(Q.KIND > ${it.kind} OR (Q.KIND = ${it.kind} AND Q.ID > ${it.id})))) "
         }.orEmpty()
         // Scope: a folder means its whole subtree (a search that missed
         // subfolders would surprise), a volume means every path it owns.
@@ -680,25 +717,42 @@ object CatalogDb {
                     "SELECT P.PATH_ID FROM PATHS P JOIN SUB S ON P.FATHER_ID = S.PATH_ID" +
                     ") "
         } else ""
-        val scopeClause = when {
+        val fileScope = when {
             folderPathId != null -> "AND PATH_ID IN (SELECT PATH_ID FROM SUB) "
             volumeId != null ->
                 "AND PATH_ID IN (SELECT PATH_ID FROM PATHS WHERE VOLUME_ID = $volumeId) "
             else -> ""
         }
+        val folderScope = when {
+            folderPathId != null -> "AND PATH_ID IN (SELECT PATH_ID FROM SUB) "
+            volumeId != null -> "AND VOLUME_ID = $volumeId "
+            else -> ""
+        }
 
+        // One ordered stream of files and folders so keyset paging stays
+        // stable across both kinds. FILES carries folder rows too
+        // (PATH_FILE_ID points at their PATHS entry), so only plain files are
+        // matched; folders come from PATHS, synthetic roots excluded.
         val rows = query(
             session,
             scopeCte +
-                    "SELECT FIRST $limit CAST(FILE_ID AS VARCHAR(20)), " +
-                    "CAST(FILE_NAME AS VARCHAR(1000)), CAST(FILE_SIZE AS VARCHAR(20)), " +
-                    "CAST(FILE_DATETIME AS VARCHAR(32)), FILE_EXT, CAST(PATH_ID AS VARCHAR(20)), " +
-                    "UPPER(FILE_NAME) " +
+                    "SELECT FIRST $limit CAST(ID AS VARCHAR(20)), " +
+                    "CAST(NAME AS VARCHAR(1000)), CAST(SIZE AS VARCHAR(20)), " +
+                    "CAST(DT AS VARCHAR(32)), EXT, CAST(PATH_ID AS VARCHAR(20)), " +
+                    "CAST(KIND AS VARCHAR(4)), UPPER(NAME) FROM (" +
+                    "SELECT FILE_ID AS ID, FILE_NAME AS NAME, FILE_SIZE AS SIZE, " +
+                    "FILE_DATETIME AS DT, FILE_EXT AS EXT, PATH_ID AS PATH_ID, 0 AS KIND " +
                     "FROM FILES WHERE PATH_FILE_ID IS NULL " +
-                    "AND $match " +
-                    scopeClause +
+                    "AND ${matchOf("FILE_NAME")} $fileScope" +
+                    "UNION ALL " +
+                    "SELECT PATH_ID AS ID, PATH_NAME AS NAME, CAST(NULL AS BIGINT) AS SIZE, " +
+                    "CAST(NULL AS TIMESTAMP) AS DT, CAST(NULL AS VARCHAR(10)) AS EXT, " +
+                    "PATH_ID AS PATH_ID, 1 AS KIND " +
+                    "FROM PATHS WHERE FATHER_ID IS NOT NULL " +
+                    "AND ${matchOf("PATH_NAME")} $folderScope" +
+                    ") Q " +
                     afterClause +
-                    "ORDER BY UPPER(FILE_NAME), FILE_ID"
+                    "ORDER BY UPPER(NAME), KIND, ID"
         )
         if (rows.isEmpty()) return SearchPage(emptyList(), null)
 
@@ -707,6 +761,7 @@ object CatalogDb {
 
         val hits = rows.map { row ->
             val pathId = row[5]!!.toLong()
+            val isFolder = row[6]?.toIntOrNull() == 1
             val node = paths.node(pathId)
             SearchHit(
                 id = row[0]!!.toLong(),
@@ -715,11 +770,20 @@ object CatalogDb {
                 date = row[3]?.take(19),
                 ext = row[4]?.takeIf { it.isNotBlank() },
                 volumeName = node?.let { volumeNames[it.volumeId] }.orEmpty(),
-                folderPath = paths.folderPath(pathId),
+                folderPath = if (isFolder) {
+                    paths.parentFolderPath(pathId)
+                } else {
+                    paths.folderPath(pathId)
+                },
+                isFolder = isFolder,
             )
         }
         val next = if (rows.size >= limit) {
-            SearchKey(rows.last()[6].orEmpty(), rows.last()[0]!!.toLong())
+            SearchKey(
+                upperName = rows.last()[7].orEmpty(),
+                kind = rows.last()[6]?.toIntOrNull() ?: 0,
+                id = rows.last()[0]!!.toLong(),
+            )
         } else null
         return SearchPage(hits, next)
     }

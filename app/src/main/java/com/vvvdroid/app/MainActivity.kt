@@ -695,11 +695,14 @@ private fun VolumeDetailsDialog(
                 if (space.isNotEmpty()) Text(space)
                 val objects = counts
                 when {
-                    objects != null -> Text(
-                        "Objects: " +
-                                countLabel(objects.files, "file") + " · " +
-                                countLabel(objects.folders, "folder")
-                    )
+                    objects != null -> {
+                        Text(
+                            "Objects: " +
+                                    countLabel(objects.files, "file") + " · " +
+                                    countLabel(objects.folders, "folder")
+                        )
+                        Text("Content size: ${formatSize(objects.size)}")
+                    }
                     countsFailed -> Text("Object counts unavailable.", fontSize = 12.sp)
                     session != null -> Text("Counting objects…", fontSize = 12.sp)
                 }
@@ -2821,6 +2824,37 @@ private fun App(
         }
     }
 
+    /** Jumps from a folder search hit to that folder in the browse tree. */
+    fun openSearchFolder(hit: CatalogDb.SearchHit) {
+        val h = handle ?: return
+        val generation = openGeneration
+        scope.launch {
+            val chain = try {
+                withContext(CatalogDb.dispatcher) { CatalogDb.pathChain(h, hit.id) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                activity.runOnUiThread { status = "Cannot open folder: ${e.message}" }
+                return@launch
+            }
+            if (generation != openGeneration || handle != h) return@launch
+            if (chain.isEmpty()) {
+                activity.runOnUiThread { status = "Folder no longer found." }
+                return@launch
+            }
+            val volumeName = volumes.firstOrNull { it.id == chain.first().volumeId }?.name
+                ?: hit.volumeName
+            crumbs = chain.mapIndexed { index, node ->
+                if (index == 0) {
+                    Crumb.Volume(node.volumeId, node.id, volumeName)
+                } else {
+                    Crumb.Folder(node.volumeId, node.id, node.name)
+                }
+            }
+            closeSearch()
+        }
+    }
+
     val pickCatalog = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri ->
@@ -3341,7 +3375,7 @@ private fun App(
                             OutlinedTextField(
                                 value = searchText,
                                 onValueChange = { searchText = it },
-                                label = { Text("File name contains") },
+                                label = { Text("Name contains") },
                                 singleLine = true,
                                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                                 keyboardActions = KeyboardActions(onSearch = { runSearch() }),
@@ -3405,14 +3439,14 @@ private fun App(
                         val term = searchQuery
                         when {
                             term == null -> Text(
-                                "Searches file names in all volumes of the catalog.",
+                                "Searches file and folder names in all volumes of the catalog.",
                                 fontSize = 13.sp,
                             )
                             searchLoading -> LinearProgressIndicator(
                                 modifier = Modifier.fillMaxWidth(),
                             )
                             searchHits.isEmpty() -> Text(
-                                "No file name contains \"$term\" in any volume.",
+                                "No file or folder name matches \"$term\" in any volume.",
                             )
                             else -> {
                                 // Paging control stays above the list: a
@@ -3440,14 +3474,17 @@ private fun App(
                                     modifier = Modifier.weight(1f),
                                     verticalArrangement = Arrangement.spacedBy(6.dp),
                                 ) {
-                                    items(searchHits, key = { it.id }) { hit ->
+                                    items(searchHits, key = { "${it.isFolder}:${it.id}" }) { hit ->
                                         Card(
                                             modifier = Modifier.fillMaxWidth()
-                                                .clickable { searchHitInfo = hit },
+                                                .clickable {
+                                                    if (hit.isFolder) openSearchFolder(hit)
+                                                    else searchHitInfo = hit
+                                                },
                                         ) {
                                             Column(Modifier.padding(12.dp)) {
                                                 Text(
-                                                    "📄  " + hit.name,
+                                                    (if (hit.isFolder) "📁  " else "📄  ") + hit.name,
                                                     fontWeight = FontWeight.SemiBold,
                                                 )
                                                 Text(
@@ -3460,7 +3497,11 @@ private fun App(
                                                     fontSize = 12.sp,
                                                 )
                                                 val meta = buildString {
-                                                    hit.size?.let { append(formatSize(it)) }
+                                                    if (hit.isFolder) append("folder")
+                                                    hit.size?.let {
+                                                        if (isNotEmpty()) append(" · ")
+                                                        append(formatSize(it))
+                                                    }
                                                     hit.date?.takeIf { it.isNotBlank() }?.let {
                                                         if (isNotEmpty()) append(" · ")
                                                         append(it)
@@ -4088,7 +4129,8 @@ private fun ServerCatalogDialog(
                     Text("Remember password", fontSize = 13.sp)
                 }
                 Text(
-                    "The connection is not encrypted unless you tunnel it (VPN/SSH).",
+                    "The connection is not encrypted unless you tunnel it (VPN/SSH). " +
+                            "For TLS, connect through a VPN or an SSH port forward.",
                     fontSize = 12.sp,
                 )
                 error?.let {
