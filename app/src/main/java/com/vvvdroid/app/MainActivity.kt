@@ -1709,7 +1709,7 @@ private fun App(
     }
     var serverUser by remember { mutableStateOf(serverPrefs.getString("user", "SYSDBA").orEmpty()) }
     var serverPassword by remember {
-        mutableStateOf(serverPrefs.getString("password", "").orEmpty())
+        mutableStateOf(ServerPasswordStore.load(serverPrefs))
     }
     var serverSavePassword by remember {
         mutableStateOf(serverPrefs.getBoolean("savePassword", true))
@@ -2401,9 +2401,13 @@ private fun App(
             .putString("port", target.port.orEmpty())
             .putString("database", target.database)
             .putString("user", target.user)
-            .putString("password", if (serverSavePassword) target.password else "")
             .putBoolean("savePassword", serverSavePassword)
             .apply()
+        // Keystore-encrypted; an empty value forgets it.
+        ServerPasswordStore.save(
+            serverPrefs,
+            if (serverSavePassword) target.password else "",
+        )
     }
 
     /** Opens a remote catalog. The local-only steps (header checks, RW
