@@ -3375,7 +3375,15 @@ private fun App(
                             OutlinedTextField(
                                 value = searchText,
                                 onValueChange = { searchText = it },
-                                label = { Text("Name contains") },
+                                label = {
+                                    Text(
+                                        when (searchMode) {
+                                            CatalogDb.SearchMode.CONTAINS -> "Name contains"
+                                            CatalogDb.SearchMode.STARTS_WITH -> "Name starts with"
+                                            CatalogDb.SearchMode.EXACT -> "Name is"
+                                        }
+                                    )
+                                },
                                 singleLine = true,
                                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                                 keyboardActions = KeyboardActions(onSearch = { runSearch() }),
@@ -3437,16 +3445,30 @@ private fun App(
                         StorageAccessWarning(hasAllFiles, catalogOpen = true)
 
                         val term = searchQuery
+                        // Same wording as the field label, so the empty state
+                        // names the mode and scope that actually ran.
+                        val modeWord = when (searchMode) {
+                            CatalogDb.SearchMode.CONTAINS -> "contains"
+                            CatalogDb.SearchMode.STARTS_WITH -> "starts with"
+                            CatalogDb.SearchMode.EXACT -> "is exactly"
+                        }
+                        val scopeWord = when {
+                            effectiveScope == SearchScope.FOLDER && scopeFolder != null ->
+                                "folder ${scopeFolder.title}"
+                            effectiveScope == SearchScope.VOLUME && scopeVolume != null ->
+                                "volume ${scopeVolume.title}"
+                            else -> "any volume"
+                        }
                         when {
                             term == null -> Text(
-                                "Searches file and folder names in all volumes of the catalog.",
+                                "Searches file and folder names in $scopeWord.",
                                 fontSize = 13.sp,
                             )
                             searchLoading -> LinearProgressIndicator(
                                 modifier = Modifier.fillMaxWidth(),
                             )
                             searchHits.isEmpty() -> Text(
-                                "No file or folder name matches \"$term\" in any volume.",
+                                "No file or folder name $modeWord \"$term\" in $scopeWord.",
                             )
                             else -> {
                                 // Paging control stays above the list: a

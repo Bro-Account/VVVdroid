@@ -608,6 +608,49 @@ object CatalogDb {
     private class PathResolver(private val session: CatalogSession) {
         private val cache = HashMap<Long, PathNode?>()
 
+        private companion object {
+            /** IN-list size per lookup: one statement stays small. */
+            const val CHUNK = 400
+        }
+
+        /**
+         * Resolves [ids] and their ancestor chains in batched primary-key
+         * lookups: one query per tree level (plus one per [CHUNK] ids)
+         * instead of one query per node, which matters when a page carries
+         * hits from hundreds of folders. Missing ids are cached as absent
+         * so [node] does not query them again.
+         */
+        fun prefetch(ids: Collection<Long>) {
+            var pending = ids.toSet() - cache.keys
+            var guard = 0
+            while (pending.isNotEmpty() && guard++ < 1024) {
+                val fathers = HashSet<Long>()
+                for (chunk in pending.chunked(CHUNK)) {
+                    val found = query(
+                        session,
+                        "SELECT CAST(PATH_ID AS VARCHAR(20)), " +
+                                "CAST(VOLUME_ID AS VARCHAR(20)), " +
+                                "CAST(PATH_NAME AS VARCHAR(1000)), " +
+                                "CAST(FATHER_ID AS VARCHAR(20)) " +
+                                "FROM PATHS WHERE PATH_ID IN (${chunk.joinToString(",")})"
+                    )
+                    for (row in found) {
+                        val id = row[0]!!.toLong()
+                        val fatherId = row[3]?.toLongOrNull()
+                        cache[id] = PathNode(
+                            id = id,
+                            volumeId = row[1]!!.toLong(),
+                            name = row[2].orEmpty(),
+                            fatherId = fatherId,
+                        )
+                        if (fatherId != null) fathers.add(fatherId)
+                    }
+                    for (id in chunk) if (!cache.containsKey(id)) cache[id] = null
+                }
+                pending = fathers.filter { !cache.containsKey(it) }.toSet()
+            }
+        }
+
         fun node(id: Long): PathNode? {
             if (cache.containsKey(id)) return cache[id]
             val found = query(
@@ -667,13 +710,11 @@ object CatalogDb {
      *  filename radio box (equal / starts with / contains). */
     enum class SearchMode { CONTAINS, STARTS_WITH, EXACT }
 
-    /** Position of one page's last hit in the search order (volume name,
-     *  location path, `UPPER(NAME)`, kind, id; kind 0 = file, 1 = folder):
-     *  the next page starts strictly after it. Keyset paging - unlike
-     *  OFFSET - cannot duplicate or skip rows when the catalog changes
-     *  between requests. */
+    /** Position of one page's last hit in the search order (location path,
+     *  `UPPER(NAME)`, kind, id; kind 0 = file, 1 = folder): the next page
+     *  starts strictly after it. Keyset paging - unlike OFFSET - cannot
+     *  duplicate or skip rows when the catalog changes between requests. */
     data class SearchKey(
-        val volumeName: String,
         val locationId: Long,
         val upperName: String,
         val kind: Int,
@@ -712,12 +753,10 @@ object CatalogDb {
             SearchMode.EXACT -> "UPPER($column) = UPPER('$escaped')"
         }
         val afterClause = after?.let {
-            val volume = it.volumeName.replace("'", "''")
             val name = it.upperName.replace("'", "''")
-            "WHERE (VOL_NAME > '$volume' OR (VOL_NAME = '$volume' AND " +
-                    "(LOC_ID > ${it.locationId} OR (LOC_ID = ${it.locationId} AND " +
+            "WHERE (LOC_ID > ${it.locationId} OR (LOC_ID = ${it.locationId} AND " +
                     "(UPPER(NAME) > '$name' OR (UPPER(NAME) = '$name' AND " +
-                    "(KIND > ${it.kind} OR (KIND = ${it.kind} AND ID > ${it.id})))))))) "
+                    "(KIND > ${it.kind} OR (KIND = ${it.kind} AND ID > ${it.id})))))) "
         }.orEmpty()
         // Scope: a folder means its whole subtree (a search that missed
         // subfolders would surprise), a volume means every path it owns.
@@ -728,6 +767,11 @@ object CatalogDb {
                     "SELECT P.PATH_ID FROM PATHS P JOIN SUB S ON P.FATHER_ID = S.PATH_ID" +
                     ") "
         } else ""
+        // The files branch joins PATHS only for a volume scope; a folder
+        // scope is an IN over the subtree CTE and needs no join.
+        val fileFrom = if (volumeId != null && folderPathId == null) {
+            "FROM FILES F JOIN PATHS P ON P.PATH_ID = F.PATH_ID "
+        } else "FROM FILES F "
         val fileScope = when {
             folderPathId != null -> "AND F.PATH_ID IN (SELECT PATH_ID FROM SUB) "
             volumeId != null -> "AND P.VOLUME_ID = $volumeId "
@@ -744,51 +788,54 @@ object CatalogDb {
         // (PATH_FILE_ID points at their PATHS entry), so only plain files are
         // matched; folders come from PATHS, synthetic roots excluded.
         // LOC_ID is the folder the hit lives in (a folder hit sits in its
-        // parent), so results group by folder: volume name, then folder,
-        // then name. Folder order follows the catalog's depth-first path
-        // order; building full path strings per hit just to sort them would
-        // be far more expensive on a big catalog.
+        // parent), so results group by folder in path order - the catalog's
+        // depth-first order, which also keeps each volume together. The
+        // volume name is resolved per hit afterwards instead of joining
+        // VOLUMES into the scan: a per-row volume join cost about a third of
+        // the query time on a test catalog.
         val rows = query(
             session,
             scopeCte +
                     "SELECT FIRST $limit CAST(ID AS VARCHAR(20)), " +
                     "CAST(NAME AS VARCHAR(1000)), CAST(SIZE AS VARCHAR(20)), " +
                     "CAST(DT AS VARCHAR(32)), EXT, CAST(PATH_ID AS VARCHAR(20)), " +
-                    "CAST(KIND AS VARCHAR(4)), UPPER(NAME), CAST(LOC_ID AS VARCHAR(20)), " +
-                    "VOL_NAME FROM (" +
+                    "CAST(KIND AS VARCHAR(4)), UPPER(NAME), CAST(LOC_ID AS VARCHAR(20)) FROM (" +
                     "SELECT F.FILE_ID AS ID, F.FILE_NAME AS NAME, F.FILE_SIZE AS SIZE, " +
                     "F.FILE_DATETIME AS DT, F.FILE_EXT AS EXT, F.PATH_ID AS PATH_ID, " +
-                    "0 AS KIND, F.PATH_ID AS LOC_ID, V.VOLUME_NAME AS VOL_NAME " +
-                    "FROM FILES F JOIN PATHS P ON P.PATH_ID = F.PATH_ID " +
-                    "JOIN VOLUMES V ON V.VOLUME_ID = P.VOLUME_ID " +
+                    "0 AS KIND, F.PATH_ID AS LOC_ID " +
+                    fileFrom +
                     "WHERE F.PATH_FILE_ID IS NULL " +
                     "AND ${matchOf("F.FILE_NAME")} $fileScope" +
                     "UNION ALL " +
                     "SELECT P.PATH_ID AS ID, P.PATH_NAME AS NAME, " +
                     "CAST(NULL AS BIGINT) AS SIZE, CAST(NULL AS TIMESTAMP) AS DT, " +
                     "CAST(NULL AS VARCHAR(10)) AS EXT, P.PATH_ID AS PATH_ID, 1 AS KIND, " +
-                    "P.FATHER_ID AS LOC_ID, V.VOLUME_NAME AS VOL_NAME " +
-                    "FROM PATHS P JOIN VOLUMES V ON V.VOLUME_ID = P.VOLUME_ID " +
+                    "P.FATHER_ID AS LOC_ID " +
+                    "FROM PATHS P " +
                     "WHERE P.FATHER_ID IS NOT NULL " +
                     "AND ${matchOf("P.PATH_NAME")} $folderScope" +
                     ") Q " +
                     afterClause +
-                    "ORDER BY VOL_NAME, LOC_ID, UPPER(NAME), KIND, ID"
+                    "ORDER BY LOC_ID, UPPER(NAME), KIND, ID"
         )
         if (rows.isEmpty()) return SearchPage(emptyList(), null)
 
         val paths = PathResolver(session)
+        // One batched lookup per tree level instead of a query per hit.
+        paths.prefetch(rows.map { it[5]!!.toLong() })
+        val volumeNames = volumes(session).associate { it.id to it.name }
 
         val hits = rows.map { row ->
             val pathId = row[5]!!.toLong()
             val isFolder = row[6]?.toIntOrNull() == 1
+            val node = paths.node(pathId)
             SearchHit(
                 id = row[0]!!.toLong(),
                 name = row[1].orEmpty(),
                 size = row[2]?.toLongOrNull(),
                 date = row[3]?.take(19),
                 ext = row[4]?.takeIf { it.isNotBlank() },
-                volumeName = row[9].orEmpty(),
+                volumeName = node?.let { volumeNames[it.volumeId] }.orEmpty(),
                 folderPath = if (isFolder) {
                     paths.parentFolderPath(pathId)
                 } else {
@@ -800,7 +847,6 @@ object CatalogDb {
         }
         val next = if (rows.size >= limit) {
             SearchKey(
-                volumeName = rows.last()[9].orEmpty(),
                 locationId = rows.last()[8]!!.toLong(),
                 upperName = rows.last()[7].orEmpty(),
                 kind = rows.last()[6]?.toIntOrNull() ?: 0,
