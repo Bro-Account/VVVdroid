@@ -167,6 +167,18 @@ private sealed class Crumb(val title: String) {
  *  folder and its subtree. */
 private enum class SearchScope { ALL, VOLUME, FOLDER }
 
+/** The inputs of one executed search. The chips and the text field can
+ *  change afterwards without re-running anything, so the results, paging
+ *  and their captions stay tied to this snapshot until Search is pressed
+ *  again. */
+private data class SearchRun(
+    val term: String,
+    val mode: CatalogDb.SearchMode,
+    val scope: SearchScope,
+    val volumeId: Long?,
+    val folderId: Long?,
+)
+
 /** A catalog a provider exposes only as a stream (no resolvable path); it has
  *  to be copied into app storage before Firebird can open it. */
 private class StreamSource(val uri: Uri, val name: String, val size: Long?)
@@ -1772,13 +1784,15 @@ private fun App(
     var createBrowseOpen by remember { mutableStateOf(false) }
     val scanCancelFlag = remember { java.util.concurrent.atomic.AtomicBoolean(false) }
 
-    // search state: [searchOpen] shows the search screen, [searchQuery] is the
-    // term whose results are on screen
+    // search state: [searchOpen] shows the search screen, [searchRun] is the
+    // executed search whose results are on screen
     var searchText by remember { mutableStateOf("") }
     var searchOpen by remember { mutableStateOf(false) }
     var searchMode by remember { mutableStateOf(CatalogDb.SearchMode.CONTAINS) }
     var searchScope by remember { mutableStateOf(SearchScope.ALL) }
-    var searchQuery by remember { mutableStateOf<String?>(null) }
+    // The executed search: results, paging and captions refer to it, while
+    // the chips can already show the next selection.
+    var searchRun by remember { mutableStateOf<SearchRun?>(null) }
     var searchHits by remember { mutableStateOf<List<CatalogDb.SearchHit>>(emptyList()) }
     var searchLoading by remember { mutableStateOf(false) }
     // keyset of the next page (null = no more) and the page fetch in flight
@@ -1801,6 +1815,17 @@ private fun App(
     // Navigating invalidates the scope; closing and reopening search at the
     // same place keeps it.
     LaunchedEffect(crumbs) { searchScope = SearchScope.ALL }
+
+    // The run that pressing Search would start right now. Chips and the text
+    // field only change this; they never start a search themselves, so a
+    // slow query cannot be triggered by a stray chip tap.
+    fun pendingSearchRun(term: String = searchText.trim()) = SearchRun(
+        term = term,
+        mode = searchMode,
+        scope = effectiveScope,
+        volumeId = if (effectiveScope == SearchScope.VOLUME) scopeVolume?.id else null,
+        folderId = if (effectiveScope == SearchScope.FOLDER) scopeFolder?.id else null,
+    )
 
     // Long scans and searches keep the display on: when the device sleeps
     // the whole process is suspended and the work only resumes on wake-up.
@@ -1872,7 +1897,7 @@ private fun App(
                     fileInfo = null
                     fileAudio = null
                     searchOpen = false
-                    searchQuery = null
+                    searchRun = null
                     searchHits = emptyList()
                     searchHitInfo = null
                     entriesLoading = false
@@ -1902,7 +1927,7 @@ private fun App(
         fileInfo = null
         fileAudio = null
         searchOpen = false
-        searchQuery = null
+        searchRun = null
         searchHits = emptyList()
         searchHitInfo = null
         entriesLoading = false
@@ -1917,7 +1942,7 @@ private fun App(
         focusManager.clearFocus()
         keyboard?.hide()
         searchOpen = false
-        searchQuery = null
+        searchRun = null
         searchHits = emptyList()
         searchText = ""
         searchLoading = false
@@ -1927,26 +1952,25 @@ private fun App(
 
     fun runSearch() {
         val term = searchText.trim()
-        if (term.isNotEmpty()) searchQuery = term
+        if (term.isNotEmpty()) searchRun = pendingSearchRun(term)
     }
 
-    /** Appends the next keyset page. Results are dropped unless the query
-     *  and the catalog are still the ones that started the fetch. */
+    /** Appends the next keyset page. Results are dropped unless the run and
+     *  the catalog are still the ones that started the fetch. */
     fun loadMoreSearch() {
         val h = handle ?: return
-        val q = searchQuery ?: return
+        val run = searchRun ?: return
         val after = searchNext ?: return
-        val m = searchMode
-        val s = effectiveScope
-        val v = if (s == SearchScope.VOLUME) scopeVolume?.id else null
-        val f = if (s == SearchScope.FOLDER) scopeFolder?.id else null
         if (searchMoreLoading || searchLoading) return
         searchMoreLoading = true
         scope.launch {
             val started = System.nanoTime()
             val page = try {
                 withContext(CatalogDb.dispatcher) {
-                    CatalogDb.search(h, q, SEARCH_LIMIT, m, after, v, f)
+                    CatalogDb.search(
+                        h, run.term, SEARCH_LIMIT, run.mode, after,
+                        run.volumeId, run.folderId,
+                    )
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -1957,9 +1981,7 @@ private fun App(
             val elapsedMs = (System.nanoTime() - started) / 1_000_000
             activity.runOnUiThread {
                 searchMoreLoading = false
-                if (page != null && searchQuery == q && searchMode == m &&
-                    searchScope == s && handle == h
-                ) {
+                if (page != null && searchRun == run && handle == h) {
                     searchHits = searchHits + page.hits
                     searchNext = page.next
                     searchMillis = elapsedMs
@@ -2892,7 +2914,7 @@ private fun App(
             if (!autoSearch.isNullOrBlank()) {
                 searchText = autoSearch
                 searchOpen = true
-                searchQuery = autoSearch
+                searchRun = pendingSearchRun(autoSearch)
             }
         }
     }
@@ -3002,12 +3024,13 @@ private fun App(
         }
     }
 
-    // Search runs off the UI thread; [searchQuery] doubles as the trigger and
-    // as the term shown in the results header.
-    LaunchedEffect(handle, searchQuery, searchMode, effectiveScope, scopeVolume?.id, scopeFolder?.id) {
+    // Search runs off the UI thread when a run is started (Search pressed or
+    // a launch intent); [searchRun] is the trigger and the snapshot the
+    // results belong to. Changing the chips or the text does not re-run it.
+    LaunchedEffect(handle, searchRun) {
         val h = handle
-        val q = searchQuery
-        if (h == null || q == null) {
+        val run = searchRun
+        if (h == null || run == null) {
             searchHits = emptyList()
             return@LaunchedEffect
         }
@@ -3016,13 +3039,13 @@ private fun App(
         searchNext = null
         searchMoreLoading = false
         searchMillis = null
-        val mode = searchMode
-        val volumeScope = if (effectiveScope == SearchScope.VOLUME) scopeVolume?.id else null
-        val folderScope = if (effectiveScope == SearchScope.FOLDER) scopeFolder?.id else null
         val started = System.nanoTime()
         val page = try {
             withContext(CatalogDb.dispatcher) {
-                CatalogDb.search(h, q, SEARCH_LIMIT, mode, null, volumeScope, folderScope)
+                CatalogDb.search(
+                    h, run.term, SEARCH_LIMIT, run.mode, null,
+                    run.volumeId, run.folderId,
+                )
             }
         } catch (e: CancellationException) {
             throw e
@@ -3036,6 +3059,10 @@ private fun App(
             searchHits = page.hits
             searchNext = page.next
             searchMillis = elapsedMs
+        } else {
+            // Drop the run so the empty state does not claim "no matches"
+            // after a failure, and Search is enabled for another attempt.
+            searchRun = null
         }
     }
 
@@ -3374,10 +3401,15 @@ private fun App(
                             .padding(16.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
+                        // What pressing Search would run now. The chips and
+                        // the text only change this; the results below stay
+                        // until Search is pressed.
+                        val pendingRun = pendingSearchRun()
+                        val searchDirty = searchRun != pendingRun
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             TextButton(onClick = { closeSearch() }) { Text("← Back") }
                             Spacer(Modifier.weight(1f))
-                            if (!searchLoading && searchQuery != null) {
+                            if (!searchLoading && searchRun != null) {
                                 Text(
                                     buildString {
                                         append("${searchHits.size} matches")
@@ -3410,13 +3442,14 @@ private fun App(
                                 modifier = Modifier.weight(1f),
                             )
                             Button(
-                                enabled = searchText.isNotBlank() && !searchLoading,
+                                enabled = searchText.isNotBlank() && !searchLoading &&
+                                        !searchMoreLoading && searchDirty,
                                 onClick = { runSearch() },
                             ) { Text("Search") }
                         }
 
                         // Match modes, like the desktop's filename radio box;
-                        // changing one re-runs the current query.
+                        // changing one only marks the search as pending.
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             CatalogDb.SearchMode.entries.forEach { mode ->
                                 FilterChip(
@@ -3462,33 +3495,51 @@ private fun App(
                             }
                         }
 
+                        if (searchDirty && searchRun != null && !searchLoading) {
+                            Text(
+                                "Search settings changed - press Search to update the results.",
+                                fontSize = 12.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+
                         StorageAccessWarning(hasAllFiles, catalogOpen = true)
 
-                        val term = searchQuery
+                        val run = searchRun
+                        val term = run?.term
                         // Same wording as the field label, so the empty state
                         // names the mode and scope that actually ran.
-                        val modeWord = when (searchMode) {
-                            CatalogDb.SearchMode.CONTAINS -> "contains"
+                        val modeWord = when (run?.mode) {
                             CatalogDb.SearchMode.STARTS_WITH -> "starts with"
                             CatalogDb.SearchMode.EXACT -> "is exactly"
+                            else -> "contains"
                         }
-                        val scopeWord = when {
-                            effectiveScope == SearchScope.FOLDER && scopeFolder != null ->
-                                "folder ${scopeFolder.title}"
-                            effectiveScope == SearchScope.VOLUME && scopeVolume != null ->
-                                "volume ${scopeVolume.title}"
-                            else -> "any volume"
-                        }
+                        fun scopeWord(scope: SearchScope, volumeId: Long?, folderId: Long?): String =
+                            when {
+                                scope == SearchScope.FOLDER && folderId != null ->
+                                    scopeFolder?.takeIf { it.id == folderId }
+                                        ?.let { "folder ${it.title}" } ?: "the selected folder"
+                                scope == SearchScope.VOLUME && volumeId != null ->
+                                    scopeVolume?.takeIf { it.id == volumeId }
+                                        ?.let { "volume ${it.title}" } ?: "the selected volume"
+                                else -> "any volume"
+                            }
                         when {
                             term == null -> Text(
-                                "Searches file and folder names in $scopeWord.",
+                                "Searches file and folder names in " +
+                                        scopeWord(
+                                            pendingRun.scope,
+                                            pendingRun.volumeId,
+                                            pendingRun.folderId,
+                                        ) + ".",
                                 fontSize = 13.sp,
                             )
                             searchLoading -> LinearProgressIndicator(
                                 modifier = Modifier.fillMaxWidth(),
                             )
                             searchHits.isEmpty() -> Text(
-                                "No file or folder name $modeWord \"$term\" in $scopeWord.",
+                                "No file or folder name $modeWord \"$term\" in " +
+                                        scopeWord(run.scope, run.volumeId, run.folderId) + ".",
                             )
                             else -> {
                                 // Paging control stays above the list: a
