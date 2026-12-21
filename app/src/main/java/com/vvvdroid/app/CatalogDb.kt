@@ -752,12 +752,12 @@ object CatalogDb {
             SearchMode.STARTS_WITH -> "UPPER($column) STARTING WITH UPPER('$escaped')"
             SearchMode.EXACT -> "UPPER($column) = UPPER('$escaped')"
         }
-        val afterClause = after?.let {
+        val afterCond = after?.let {
             val name = it.upperName.replace("'", "''")
-            "WHERE (LOC_ID > ${it.locationId} OR (LOC_ID = ${it.locationId} AND " +
+            "(LOC_ID > ${it.locationId} OR (LOC_ID = ${it.locationId} AND " +
                     "(UPPER(NAME) > '$name' OR (UPPER(NAME) = '$name' AND " +
-                    "(KIND > ${it.kind} OR (KIND = ${it.kind} AND ID > ${it.id})))))) "
-        }.orEmpty()
+                    "(KIND > ${it.kind} OR (KIND = ${it.kind} AND ID > ${it.id}))))))"
+        }
         // Scope: a folder means its whole subtree (a search that missed
         // subfolders would surprise), a volume means every path it owns.
         val scopeCte = if (folderPathId != null) {
@@ -767,13 +767,21 @@ object CatalogDb {
                     "SELECT P.PATH_ID FROM PATHS P JOIN SUB S ON P.FATHER_ID = S.PATH_ID" +
                     ") "
         } else ""
-        // The files branch joins PATHS only for a volume scope; a folder
-        // scope is an IN over the subtree CTE and needs no join.
-        val fileFrom = if (volumeId != null && folderPathId == null) {
+        // The folder's volume lets a scoped plan drive from the volume index;
+        // every subtree path is in that volume anyway.
+        val folderVolumeId = if (folderPathId != null) {
+            query(
+                session,
+                "SELECT CAST(VOLUME_ID AS VARCHAR(20)) FROM PATHS WHERE PATH_ID = $folderPathId"
+            ).firstOrNull()?.get(0)?.toLongOrNull()
+        } else null
+        val scoped = volumeId != null || folderPathId != null
+        val fileFrom = if (scoped) {
             "FROM FILES F JOIN PATHS P ON P.PATH_ID = F.PATH_ID "
         } else "FROM FILES F "
         val fileScope = when {
-            folderPathId != null -> "AND F.PATH_ID IN (SELECT PATH_ID FROM SUB) "
+            folderPathId != null -> "AND P.PATH_ID IN (SELECT PATH_ID FROM SUB) " +
+                    (folderVolumeId?.let { "AND P.VOLUME_ID = $it " } ?: "")
             volumeId != null -> "AND P.VOLUME_ID = $volumeId "
             else -> ""
         }
@@ -782,17 +790,35 @@ object CatalogDb {
             volumeId != null -> "AND P.VOLUME_ID = $volumeId "
             else -> ""
         }
+        // CONTAINS cannot use the name index, so a scoped search scans from
+        // PATHS (volume index) and probes FILES by path instead of reading
+        // every file and filtering afterwards. The optimizer does not pick
+        // this by itself (it scans FILES in all scoped tests).
+        val filePlan = if (mode == SearchMode.CONTAINS && scoped) {
+            " PLAN JOIN (P INDEX (FK_PATHS_VOLUMES), F INDEX (FK_FILES_PATHS))"
+        } else ""
+        // FILES carries folder rows too (PATH_FILE_ID points at their PATHS
+        // entry). Kept inside the FILES branch, that marker makes the
+        // optimizer prefer the FK index over the computed name index, which
+        // turns a prefix range scan into a full table scan; for prefix and
+        // exact matches it is therefore applied outside the union.
+        val markerOutside = mode != SearchMode.CONTAINS
+        val fileRows = if (markerOutside) "" else "F.PATH_FILE_ID IS NULL AND "
+        val outerConds = buildList {
+            afterCond?.let { add(it) }
+            if (markerOutside) add("(KIND = 1 OR FILE_PATH_ID IS NULL)")
+        }
+        val outerWhere = if (outerConds.isEmpty()) "" else
+            "WHERE ${outerConds.joinToString(" AND ")} "
 
         // One ordered stream of files and folders so keyset paging stays
-        // stable across both kinds. FILES carries folder rows too
-        // (PATH_FILE_ID points at their PATHS entry), so only plain files are
-        // matched; folders come from PATHS, synthetic roots excluded.
-        // LOC_ID is the folder the hit lives in (a folder hit sits in its
-        // parent), so results group by folder in path order - the catalog's
-        // depth-first order, which also keeps each volume together. The
-        // volume name is resolved per hit afterwards instead of joining
-        // VOLUMES into the scan: a per-row volume join cost about a third of
-        // the query time on a test catalog.
+        // stable across both kinds. LOC_ID is the folder the hit lives in
+        // (a folder hit sits in its parent), so results group by folder in
+        // path order - the catalog's depth-first order, which also keeps
+        // each volume together. The volume name is resolved per hit
+        // afterwards instead of joining VOLUMES into the scan: a per-row
+        // volume join cost about a third of the query time on a test
+        // catalog.
         val rows = query(
             session,
             scopeCte +
@@ -802,20 +828,20 @@ object CatalogDb {
                     "CAST(KIND AS VARCHAR(4)), UPPER(NAME), CAST(LOC_ID AS VARCHAR(20)) FROM (" +
                     "SELECT F.FILE_ID AS ID, F.FILE_NAME AS NAME, F.FILE_SIZE AS SIZE, " +
                     "F.FILE_DATETIME AS DT, F.FILE_EXT AS EXT, F.PATH_ID AS PATH_ID, " +
-                    "0 AS KIND, F.PATH_ID AS LOC_ID " +
+                    "0 AS KIND, F.PATH_ID AS LOC_ID, F.PATH_FILE_ID AS FILE_PATH_ID " +
                     fileFrom +
-                    "WHERE F.PATH_FILE_ID IS NULL " +
-                    "AND ${matchOf("F.FILE_NAME")} $fileScope" +
+                    "WHERE $fileRows ${matchOf("F.FILE_NAME")} $fileScope" +
+                    filePlan +
                     "UNION ALL " +
                     "SELECT P.PATH_ID AS ID, P.PATH_NAME AS NAME, " +
                     "CAST(NULL AS BIGINT) AS SIZE, CAST(NULL AS TIMESTAMP) AS DT, " +
                     "CAST(NULL AS VARCHAR(10)) AS EXT, P.PATH_ID AS PATH_ID, 1 AS KIND, " +
-                    "P.FATHER_ID AS LOC_ID " +
+                    "P.FATHER_ID AS LOC_ID, CAST(NULL AS BIGINT) AS FILE_PATH_ID " +
                     "FROM PATHS P " +
                     "WHERE P.FATHER_ID IS NOT NULL " +
                     "AND ${matchOf("P.PATH_NAME")} $folderScope" +
                     ") Q " +
-                    afterClause +
+                    outerWhere +
                     "ORDER BY LOC_ID, UPPER(NAME), KIND, ID"
         )
         if (rows.isEmpty()) return SearchPage(emptyList(), null)
