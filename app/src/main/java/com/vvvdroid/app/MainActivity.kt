@@ -562,6 +562,10 @@ private fun formatSize(bytes: Long): String {
     return String.format(Locale.getDefault(), "%.1f %s", value, units[unit])
 }
 
+/** Search duration in seconds, one decimal: "15.2 s". */
+private fun formatSearchTime(millis: Long): String =
+    String.format(Locale.getDefault(), "%.1f s", millis / 1000.0)
+
 /** "1,234 files" / "1 folder": locale-grouped count with a plural. */
 private fun countLabel(count: Long, singular: String): String {
     val number = String.format(Locale.getDefault(), "%,d", count)
@@ -1780,6 +1784,9 @@ private fun App(
     // keyset of the next page (null = no more) and the page fetch in flight
     var searchNext by remember { mutableStateOf<CatalogDb.SearchKey?>(null) }
     var searchMoreLoading by remember { mutableStateOf(false) }
+    // Duration of the last completed search request (first page or a page
+    // appended by "Load more"), shown next to the hit count.
+    var searchMillis by remember { mutableStateOf<Long?>(null) }
 
     // Scope options come from the browse position: a volume is available
     // whenever one is open, a folder only inside one. A scope that no longer
@@ -1936,6 +1943,7 @@ private fun App(
         if (searchMoreLoading || searchLoading) return
         searchMoreLoading = true
         scope.launch {
+            val started = System.nanoTime()
             val page = try {
                 withContext(CatalogDb.dispatcher) {
                     CatalogDb.search(h, q, SEARCH_LIMIT, m, after, v, f)
@@ -1946,6 +1954,7 @@ private fun App(
                 activity.runOnUiThread { status = "Search failed: ${e.message}" }
                 null
             }
+            val elapsedMs = (System.nanoTime() - started) / 1_000_000
             activity.runOnUiThread {
                 searchMoreLoading = false
                 if (page != null && searchQuery == q && searchMode == m &&
@@ -1953,6 +1962,7 @@ private fun App(
                 ) {
                     searchHits = searchHits + page.hits
                     searchNext = page.next
+                    searchMillis = elapsedMs
                 }
             }
         }
@@ -3005,9 +3015,11 @@ private fun App(
         searchHits = emptyList()
         searchNext = null
         searchMoreLoading = false
+        searchMillis = null
         val mode = searchMode
         val volumeScope = if (effectiveScope == SearchScope.VOLUME) scopeVolume?.id else null
         val folderScope = if (effectiveScope == SearchScope.FOLDER) scopeFolder?.id else null
+        val started = System.nanoTime()
         val page = try {
             withContext(CatalogDb.dispatcher) {
                 CatalogDb.search(h, q, SEARCH_LIMIT, mode, null, volumeScope, folderScope)
@@ -3018,10 +3030,12 @@ private fun App(
             activity.runOnUiThread { status = "Search failed: ${e.message}" }
             null
         }
+        val elapsedMs = (System.nanoTime() - started) / 1_000_000
         searchLoading = false
         if (page != null) {
             searchHits = page.hits
             searchNext = page.next
+            searchMillis = elapsedMs
         }
     }
 
@@ -3364,7 +3378,13 @@ private fun App(
                             TextButton(onClick = { closeSearch() }) { Text("← Back") }
                             Spacer(Modifier.weight(1f))
                             if (!searchLoading && searchQuery != null) {
-                                Text("${searchHits.size} matches", fontSize = 12.sp)
+                                Text(
+                                    buildString {
+                                        append("${searchHits.size} matches")
+                                        searchMillis?.let { append(" (${formatSearchTime(it)})") }
+                                    },
+                                    fontSize = 12.sp,
+                                )
                             }
                         }
 
