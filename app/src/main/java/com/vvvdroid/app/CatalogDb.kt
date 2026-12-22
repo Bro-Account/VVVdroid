@@ -552,6 +552,11 @@ object CatalogDb {
         return folders + files
     }
 
+    private const val VIRTUAL_FOLDER_COLUMNS =
+        "SELECT CAST(PATH_ID AS VARCHAR(20)), CAST(PATH AS VARCHAR(1000)), " +
+                "CAST(FATHER_ID AS VARCHAR(20)), CAST(PHYS_PATH_ID AS VARCHAR(20)) " +
+                "FROM VIRTUAL_PATHS"
+
     /**
      * Roots ([fatherId] null) or children of one node of the virtual folder
      * tree. Same query as the desktop's virtual view (`UPPER(PATH)` order).
@@ -561,18 +566,25 @@ object CatalogDb {
         val filter = if (fatherId == null) "FATHER_ID IS NULL" else "FATHER_ID = $fatherId"
         return query(
             session,
-            "SELECT CAST(PATH_ID AS VARCHAR(20)), CAST(PATH AS VARCHAR(1000)), " +
-                    "CAST(FATHER_ID AS VARCHAR(20)), CAST(PHYS_PATH_ID AS VARCHAR(20)) " +
-                    "FROM VIRTUAL_PATHS WHERE $filter ORDER BY UPPER(PATH)"
-        ).map {
-            VirtualFolder(
-                id = it[0]!!.toLong(),
-                name = it[1].orEmpty(),
-                fatherId = it[2]?.toLongOrNull(),
-                physPathId = it[3]?.toLongOrNull(),
-            )
-        }
+            "$VIRTUAL_FOLDER_COLUMNS WHERE $filter ORDER BY UPPER(PATH)"
+        ).map(::virtualFolderOf)
     }
+
+    /** One node of the virtual tree, or null when it no longer exists. */
+    fun virtualFolder(session: CatalogSession, id: Long): VirtualFolder? {
+        requireCurrent(session)
+        return query(
+            session,
+            "$VIRTUAL_FOLDER_COLUMNS WHERE PATH_ID = $id"
+        ).firstOrNull()?.let(::virtualFolderOf)
+    }
+
+    private fun virtualFolderOf(row: List<String?>) = VirtualFolder(
+        id = row[0]!!.toLong(),
+        name = row[1].orEmpty(),
+        fatherId = row[2]?.toLongOrNull(),
+        physPathId = row[3]?.toLongOrNull(),
+    )
 
     /**
      * Contents of one virtual folder: subfolders of the virtual tree, then

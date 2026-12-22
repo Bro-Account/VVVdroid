@@ -164,6 +164,16 @@ private sealed class Crumb(val title: String) {
     class Virtual(val id: Long, title: String) : Crumb(title)
 }
 
+/** The virtual-folder name dialog: create under [fatherId] (null = root) or
+ *  rename [renameId]. [siblingNames] are the names already present there. */
+private data class VirtualEdit(
+    val title: String,
+    val initialName: String,
+    val fatherId: Long?,
+    val renameId: Long?,
+    val siblingNames: Collection<String>,
+)
+
 /** What a search covers: everything, the current volume, or the current
  *  folder and its subtree. */
 private enum class SearchScope { ALL, VOLUME, FOLDER }
@@ -1127,6 +1137,84 @@ private fun CatalogCreateDialog(
     )
 }
 
+/** Phone/tablet actions for one virtual folder: create a child, rename or
+ *  delete it. Mirrors the desktop's Edit menu on the virtual tree. */
+@Composable
+private fun VirtualFolderMenu(
+    onNewSubfolder: () -> Unit,
+    onRename: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    var open by remember { mutableStateOf(false) }
+    Box {
+        TextButton(
+            onClick = { open = true },
+            modifier = Modifier.semantics { contentDescription = "Virtual folder options" },
+        ) { Text("⋮") }
+        DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+            DropdownMenuItem(
+                text = { Text("New subfolder…") },
+                onClick = {
+                    open = false
+                    onNewSubfolder()
+                },
+            )
+            DropdownMenuItem(
+                text = { Text("Rename…") },
+                onClick = {
+                    open = false
+                    onRename()
+                },
+            )
+            DropdownMenuItem(
+                text = { Text("Delete…") },
+                onClick = {
+                    open = false
+                    onDelete()
+                },
+            )
+        }
+    }
+}
+
+@Composable
+private fun VirtualFolderEditDialog(
+    edit: VirtualEdit,
+    text: String,
+    error: String?,
+    onTextChange: (String) -> Unit,
+    onConfirm: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var focused by remember { mutableStateOf(false) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(edit.title) },
+        text = {
+            DialogBackHidesKeyboard(focused) { focused = false }
+            OutlinedTextField(
+                value = text,
+                onValueChange = onTextChange,
+                label = { Text("Folder name") },
+                singleLine = true,
+                isError = error != null,
+                supportingText = { error?.let { Text(it) } },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .onFocusChanged { focused = it.isFocused },
+            )
+        },
+        confirmButton = {
+            Button(enabled = text.isNotBlank(), onClick = onConfirm) {
+                Text(if (edit.renameId != null) "Rename" else "Create")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        },
+    )
+}
+
 /** Full-screen scan progress: the current folder, running counts and
  *  Cancel (the scan rolls back and the read-only flag is restored). */
 @Composable
@@ -1297,6 +1385,10 @@ private fun TabletCatalogLayout(
     onEntry: (CatalogDb.Entry) -> Unit,
     onVirtualView: (Boolean) -> Unit,
     onVirtualFolder: (CatalogDb.VirtualFolder) -> Unit,
+    onVirtualNewRoot: () -> Unit,
+    onVirtualNewSubfolder: () -> Unit,
+    onVirtualRename: () -> Unit,
+    onVirtualDelete: () -> Unit,
 ) {
     var menuOpen by remember { mutableStateOf(false) }
     var statusOpen by remember { mutableStateOf(false) }
@@ -1518,6 +1610,10 @@ private fun TabletCatalogLayout(
                             onClick = { onVirtualView(true) },
                             label = { Text("Virtual folders") },
                         )
+                        if (virtualView) {
+                            Spacer(Modifier.weight(1f))
+                            TextButton(onClick = onVirtualNewRoot) { Text("New folder…") }
+                        }
                     }
                     if (virtualView) {
                         if (virtualRoots.isEmpty()) {
@@ -1579,6 +1675,13 @@ private fun TabletCatalogLayout(
                                     fontSize = 11.sp,
                                 )
                             }
+                            if (crumb is Crumb.Virtual) {
+                                VirtualFolderMenu(
+                                    onNewSubfolder = onVirtualNewSubfolder,
+                                    onRename = onVirtualRename,
+                                    onDelete = onVirtualDelete,
+                                )
+                            }
                         }
                     } else {
                         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1595,6 +1698,13 @@ private fun TabletCatalogLayout(
                                         "${entries.count { !it.isFolder }} files",
                                 fontSize = 12.sp,
                             )
+                            if (crumb is Crumb.Virtual) {
+                                VirtualFolderMenu(
+                                    onNewSubfolder = onVirtualNewSubfolder,
+                                    onRename = onVirtualRename,
+                                    onDelete = onVirtualDelete,
+                                )
+                            }
                         }
                         Text(
                             crumb.title,
@@ -1787,6 +1897,15 @@ private fun App(
     val virtualEntriesCache = remember(handle) {
         mutableMapOf<Long, List<CatalogDb.Entry>>()
     }
+    // Virtual folder editing: the name dialog, the delete confirmation, the
+    // running write, and the location restored after the catalog reopens.
+    var virtualEdit by remember { mutableStateOf<VirtualEdit?>(null) }
+    var virtualEditText by remember { mutableStateOf("") }
+    var virtualEditError by remember { mutableStateOf<String?>(null) }
+    var virtualDelete by remember { mutableStateOf<CatalogDb.VirtualFolder?>(null) }
+    var virtualNotice by remember { mutableStateOf<String?>(null) }
+    var virtualBusy by remember { mutableStateOf(false) }
+    var pendingVirtualRestore by remember { mutableStateOf<List<Crumb>?>(null) }
 
     fun setVirtualView(on: Boolean) {
         virtualView = on
@@ -2679,6 +2798,175 @@ private fun App(
         scanDialogOpen = true
     }
 
+    // ---- virtual folder editing (0.10-dev-2) ----------------------------
+
+    /** Runs [edit] in one write transaction: the open session closes first
+     *  (the read-write flip needs exclusive access), then the catalog opens
+     *  again and the virtual location in [restore] comes back. */
+    fun runVirtualWrite(restore: List<Crumb>, edit: (Long) -> Unit) {
+        if (virtualBusy) return
+        val server = serverConnection
+        val path = server?.connectionString ?: dbPath
+        if (openCopyPath != null) {
+            status = "This catalog is a temporary private copy - open the " +
+                    "original catalog file to edit it."
+            return
+        }
+        virtualBusy = true
+        closeOpen()
+        scope.launch {
+            val error = try {
+                val fbHome = ensureFirebirdHome(activity)
+                withContext(CatalogDb.dispatcher) {
+                    CatalogScanner.runWriteTransaction(fbHome, path, server) { h ->
+                        edit(h)
+                    }
+                }
+                null
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                e.message ?: e.toString()
+            }
+            activity.runOnUiThread {
+                virtualBusy = false
+                if (error != null) virtualNotice = "Virtual folder edit failed: $error"
+                pendingVirtualRestore = restore
+                if (server != null) openServerTarget(server)
+                else startOpen(path, MainActivity.MODE_AUTO)
+            }
+        }
+    }
+
+    fun openVirtualCreate(father: Crumb.Virtual?) {
+        val siblings = if (father == null) {
+            virtualRoots.map { it.name }
+        } else {
+            entries.filter { it.isFolder }.map { it.name }
+        }
+        virtualEdit = VirtualEdit(
+            title = if (father == null) "New virtual folder" else "New subfolder",
+            initialName = "",
+            fatherId = father?.id,
+            renameId = null,
+            siblingNames = siblings,
+        )
+        virtualEditText = ""
+        virtualEditError = null
+    }
+
+    fun openVirtualRename() {
+        val crumb = crumbs.lastOrNull() as? Crumb.Virtual ?: return
+        val h = handle ?: return
+        scope.launch {
+            val folder = withContext(CatalogDb.dispatcher) {
+                CatalogDb.virtualFolder(h, crumb.id)
+            }
+            val siblings = if (folder != null) {
+                withContext(CatalogDb.dispatcher) {
+                    CatalogDb.virtualFolders(h, folder.fatherId)
+                }
+            } else {
+                emptyList()
+            }
+            activity.runOnUiThread {
+                when {
+                    folder == null ->
+                        virtualNotice = "The virtual folder no longer exists."
+                    folder.physPathId != null ->
+                        virtualNotice = "\"${crumb.title}\" mirrors a physical folder " +
+                                "and cannot be renamed."
+                    else -> {
+                        virtualEdit = VirtualEdit(
+                            title = "Rename virtual folder",
+                            initialName = folder.name,
+                            fatherId = folder.fatherId,
+                            renameId = folder.id,
+                            siblingNames = siblings
+                                .filter { it.id != folder.id }
+                                .map { it.name },
+                        )
+                        virtualEditText = folder.name
+                        virtualEditError = null
+                    }
+                }
+            }
+        }
+    }
+
+    fun confirmVirtualEdit() {
+        val edit = virtualEdit ?: return
+        val name = virtualEditText.trim()
+        if (name.isEmpty()) {
+            virtualEditError = "Enter a name."
+            return
+        }
+        if (edit.renameId != null && name == edit.initialName) {
+            virtualEdit = null
+            return
+        }
+        if (edit.siblingNames.any { it == name }) {
+            virtualEditError = "A folder with this name already exists here."
+            return
+        }
+        val restore = if (edit.renameId != null) {
+            crumbs.dropLast(1) + Crumb.Virtual(edit.renameId, name)
+        } else {
+            crumbs
+        }
+        virtualEdit = null
+        val sql: String
+        val params: Array<String?>
+        val types: String
+        when {
+            edit.renameId != null -> {
+                sql = "EXECUTE BLOCK (ID BIGINT = ?, NEWNAME VARCHAR(500) = ?) AS " +
+                        "DECLARE STATUS INTEGER; BEGIN " +
+                        "EXECUTE PROCEDURE SP_RENAME_VIRTUALPATH(:ID, :NEWNAME) " +
+                        "RETURNING_VALUES(:STATUS); END"
+                params = arrayOf(edit.renameId.toString(), name)
+                types = "is"
+            }
+            edit.fatherId == null -> {
+                sql = "EXECUTE BLOCK (FNAME VARCHAR(500) = ?) AS DECLARE ID BIGINT; BEGIN " +
+                        "EXECUTE PROCEDURE SP_CREATE_UNIQUE_VIRTUALPATH(:FNAME, NULL, NULL) " +
+                        "RETURNING_VALUES(:ID); END"
+                params = arrayOf(name)
+                types = "s"
+            }
+            else -> {
+                sql = "EXECUTE BLOCK (FATHER BIGINT = ?, FNAME VARCHAR(500) = ?) AS " +
+                        "DECLARE ID BIGINT; BEGIN " +
+                        "EXECUTE PROCEDURE SP_CREATE_UNIQUE_VIRTUALPATH(:FNAME, :FATHER, NULL) " +
+                        "RETURNING_VALUES(:ID); END"
+                params = arrayOf(edit.fatherId.toString(), name)
+                types = "is"
+            }
+        }
+        runVirtualWrite(restore) { h ->
+            CatalogDb.executeUpdate(h, sql, params, types)
+        }
+    }
+
+    fun requestVirtualDelete() {
+        val crumb = crumbs.lastOrNull() as? Crumb.Virtual ?: return
+        virtualDelete = CatalogDb.VirtualFolder(crumb.id, crumb.title, null, null)
+    }
+
+    fun confirmVirtualDelete() {
+        val target = virtualDelete ?: return
+        virtualDelete = null
+        runVirtualWrite(crumbs.dropLast(1)) { h ->
+            CatalogDb.executeUpdate(
+                h,
+                "EXECUTE BLOCK (ID BIGINT = ?) AS BEGIN " +
+                        "EXECUTE PROCEDURE SP_DELETE_VIRTUAL_FOLDER(:ID); END",
+                arrayOf(target.id.toString()),
+                "i",
+            )
+        }
+    }
+
     fun reopenAfterScan() {
         scanOutcome = null
         val server = scanServerTarget
@@ -3136,6 +3424,17 @@ private fun App(
         }
     }
 
+    // After a virtual-folder edit the catalog reopens; return to the virtual
+    // location the edit started from.
+    LaunchedEffect(handle) {
+        val restore = pendingVirtualRestore
+        if (handle != null && restore != null) {
+            pendingVirtualRestore = null
+            virtualView = true
+            crumbs = restore
+        }
+    }
+
     // Search runs off the UI thread when a run is started (Search pressed or
     // a launch intent); [searchRun] is the trigger and the snapshot the
     // results belong to. Changing the chips or the text does not re-run it.
@@ -3360,6 +3659,12 @@ private fun App(
                     onEntry = { entry -> openEntry(entry) },
                     onVirtualView = { setVirtualView(it) },
                     onVirtualFolder = { crumbs = listOf(Crumb.Virtual(it.id, it.name)) },
+                    onVirtualNewRoot = { openVirtualCreate(null) },
+                    onVirtualNewSubfolder = {
+                        openVirtualCreate(crumbs.lastOrNull() as? Crumb.Virtual)
+                    },
+                    onVirtualRename = { openVirtualRename() },
+                    onVirtualDelete = { requestVirtualDelete() },
                 )
             } else if (handle == null || searchOpen || crumbs.isEmpty()) {
                 if (handle == null) {
@@ -3810,7 +4115,11 @@ private fun App(
                         )
                         StorageAccessWarning(hasAllFiles, catalogOpen = true)
 
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
                             FilterChip(
                                 selected = !virtualView,
                                 onClick = { setVirtualView(false) },
@@ -3821,6 +4130,12 @@ private fun App(
                                 onClick = { setVirtualView(true) },
                                 label = { Text("Virtual folders") },
                             )
+                            if (virtualView) {
+                                Spacer(Modifier.weight(1f))
+                                TextButton(onClick = { openVirtualCreate(null) }) {
+                                    Text("New folder…")
+                                }
+                            }
                         }
 
                         if (virtualView) {
@@ -3899,6 +4214,15 @@ private fun App(
                         // Also reachable here so the search scope has the
                         // volume/folder context on phones too.
                         TextButton(onClick = { searchOpen = true }) { Text("Search") }
+                        if (crumbs.lastOrNull() is Crumb.Virtual) {
+                            VirtualFolderMenu(
+                                onNewSubfolder = {
+                                    openVirtualCreate(crumbs.lastOrNull() as? Crumb.Virtual)
+                                },
+                                onRename = { openVirtualRename() },
+                                onDelete = { requestVirtualDelete() },
+                            )
+                        }
                     }
 
                     Text(
@@ -4193,6 +4517,51 @@ private fun App(
                     },
                     confirmButton = {
                         TextButton(onClick = { fileInfo = null }) { Text("Close") }
+                    },
+                )
+            }
+
+            virtualEdit?.let { edit ->
+                VirtualFolderEditDialog(
+                    edit = edit,
+                    text = virtualEditText,
+                    error = virtualEditError,
+                    onTextChange = {
+                        virtualEditText = it
+                        virtualEditError = null
+                    },
+                    onConfirm = { confirmVirtualEdit() },
+                    onDismiss = { virtualEdit = null },
+                )
+            }
+
+            virtualDelete?.let { target ->
+                AlertDialog(
+                    onDismissRequest = { virtualDelete = null },
+                    title = { Text("Delete virtual folder?") },
+                    text = {
+                        Text(
+                            "\"${target.name}\" and everything inside it will be " +
+                                    "removed from the virtual view. Cataloged files " +
+                                    "and folders are not deleted."
+                        )
+                    },
+                    confirmButton = {
+                        Button(onClick = { confirmVirtualDelete() }) { Text("Delete") }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { virtualDelete = null }) { Text("Cancel") }
+                    },
+                )
+            }
+
+            virtualNotice?.let { notice ->
+                AlertDialog(
+                    onDismissRequest = { virtualNotice = null },
+                    title = { Text("Virtual folders") },
+                    text = { Text(notice) },
+                    confirmButton = {
+                        TextButton(onClick = { virtualNotice = null }) { Text("Close") }
                     },
                 )
             }

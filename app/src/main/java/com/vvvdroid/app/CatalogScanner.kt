@@ -855,6 +855,23 @@ object CatalogScanner {
         restoreReadOnly(fbHome, catalogPath)
     }
 
+    /**
+     * Runs [block] inside one write transaction on the catalog at
+     * [catalogPath] (a local file, or a server connection with [server]
+     * set), with the same rules as a scan: a local catalog is flipped
+     * read-write for the attach and re-flagged read-only afterwards, a
+     * read-only server catalog is refused. Must run on
+     * [CatalogDb.dispatcher] with no other attachment open.
+     */
+    fun runWriteTransaction(
+        fbHome: String,
+        catalogPath: String,
+        server: CatalogTarget.Server? = null,
+        block: (handle: Long) -> Unit,
+    ) {
+        withWritableCatalog(fbHome, catalogPath, server) { handle -> block(handle) }
+    }
+
     // ------------------------------------------------------------------
     // Debug-only exercisers, driven by MainActivity's vvv.* launch extras.
     // ------------------------------------------------------------------
