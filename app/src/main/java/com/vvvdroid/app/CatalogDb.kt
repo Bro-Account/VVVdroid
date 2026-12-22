@@ -68,6 +68,19 @@ object CatalogDb {
         val size: Long?,
         val date: String?,
         val ext: String?,
+        /** VIRTUAL_FILES row behind a virtual-view entry (null elsewhere). */
+        val virtualFileId: Long? = null,
+        /** Virtual folder a virtual-view folder row opens (null for files). */
+        val virtualFolderId: Long? = null,
+    )
+
+    /** One node of the catalog's second, user-made folder tree. */
+    data class VirtualFolder(
+        val id: Long,
+        val name: String,
+        val fatherId: Long?,
+        /** Physical PATHS row this node mirrors, if any. */
+        val physPathId: Long?,
     )
 
     init {
@@ -537,6 +550,98 @@ object CatalogDb {
             )
         }
         return folders + files
+    }
+
+    /**
+     * Roots ([fatherId] null) or children of one node of the virtual folder
+     * tree. Same query as the desktop's virtual view (`UPPER(PATH)` order).
+     */
+    fun virtualFolders(session: CatalogSession, fatherId: Long?): List<VirtualFolder> {
+        requireCurrent(session)
+        val filter = if (fatherId == null) "FATHER_ID IS NULL" else "FATHER_ID = $fatherId"
+        return query(
+            session,
+            "SELECT CAST(PATH_ID AS VARCHAR(20)), CAST(PATH AS VARCHAR(1000)), " +
+                    "CAST(FATHER_ID AS VARCHAR(20)), CAST(PHYS_PATH_ID AS VARCHAR(20)) " +
+                    "FROM VIRTUAL_PATHS WHERE $filter ORDER BY UPPER(PATH)"
+        ).map {
+            VirtualFolder(
+                id = it[0]!!.toLong(),
+                name = it[1].orEmpty(),
+                fatherId = it[2]?.toLongOrNull(),
+                physPathId = it[3]?.toLongOrNull(),
+            )
+        }
+    }
+
+    /**
+     * Contents of one virtual folder: subfolders of the virtual tree, then
+     * the VIRTUAL_FILES entries joined to their physical FILES row.
+     *
+     * A folder entry is one whose VIRTUAL_PATH_FILE_ID is set (the same rule
+     * as the desktop's IsFolder): it opens that mirrored virtual folder.
+     * Duplicate folder rows - same-named physical folders from different
+     * volumes - collapse to the first one, exactly like the desktop list.
+     */
+    fun virtualEntries(session: CatalogSession, folderId: Long): List<Entry> {
+        requireCurrent(session)
+        val subfolders = query(
+            session,
+            "SELECT CAST(PATH_ID AS VARCHAR(20)), CAST(PATH AS VARCHAR(1000)) " +
+                    "FROM VIRTUAL_PATHS WHERE FATHER_ID = $folderId ORDER BY UPPER(PATH)"
+        ).map {
+            Entry(
+                id = it[0]!!.toLong(),
+                name = it[1].orEmpty(),
+                isFolder = true,
+                size = null,
+                date = null,
+                ext = null,
+                virtualFolderId = it[0]!!.toLong(),
+            )
+        }
+        // Every virtual folder also has a marker row in its father's
+        // VIRTUAL_FILES list (desktop shows it in the list pane, the tree
+        // separately). The single Android list already shows the tree
+        // children, so those marker rows would only duplicate them.
+        val childIds = subfolders.mapTo(mutableSetOf()) { it.id }
+        val rows = query(
+            session,
+            "SELECT CAST(VF.FILE_ID AS VARCHAR(20)), " +
+                    "CAST(VF.PHYSICAL_FILE_ID AS VARCHAR(20)), " +
+                    "CAST(VF.VIRTUAL_PATH_FILE_ID AS VARCHAR(20)), " +
+                    "CAST(F.FILE_NAME AS VARCHAR(1000)), " +
+                    "CAST(F.FILE_SIZE AS VARCHAR(20)), " +
+                    "CAST(F.FILE_DATETIME AS VARCHAR(32)), F.FILE_EXT " +
+                    "FROM VIRTUAL_FILES VF INNER JOIN FILES F " +
+                    "ON VF.PHYSICAL_FILE_ID = F.FILE_ID " +
+                    "WHERE VF.VIRTUAL_PATH_ID = $folderId " +
+                    "ORDER BY UPPER(F.FILE_NAME), VF.VIRTUAL_PATH_FILE_ID DESC"
+        )
+        val entries = mutableListOf<Entry>()
+        var previousFolderName: String? = null
+        for (row in rows) {
+            val target = row[2]?.toLongOrNull()
+            val isFolder = target != null
+            if (isFolder && target in childIds) continue
+            val name = row[3].orEmpty()
+            if (isFolder && name == previousFolderName) continue
+            previousFolderName = if (isFolder) name else null
+            entries += Entry(
+                id = if (isFolder) target!! else row[1]?.toLongOrNull() ?: continue,
+                name = name,
+                isFolder = isFolder,
+                size = row[4]?.toLongOrNull(),
+                date = row[5]?.take(19),
+                ext = row[6]?.takeIf { it.isNotBlank() },
+                virtualFileId = row[0]?.toLongOrNull(),
+                virtualFolderId = target,
+            )
+        }
+        // Folders first like every other listing; both parts keep the
+        // query's name order.
+        val (entryFolders, files) = entries.partition { it.isFolder }
+        return subfolders + entryFolders + files
     }
 
     /** Recursive byte size of each direct child folder of [parentId]. The

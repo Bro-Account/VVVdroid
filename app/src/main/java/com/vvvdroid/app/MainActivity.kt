@@ -161,6 +161,7 @@ class MainActivity : ComponentActivity() {
 private sealed class Crumb(val title: String) {
     class Volume(val id: Long, val rootId: Long, title: String) : Crumb(title)
     class Folder(val volumeId: Long, val id: Long, title: String) : Crumb(title)
+    class Virtual(val id: Long, title: String) : Crumb(title)
 }
 
 /** What a search covers: everything, the current volume, or the current
@@ -1281,6 +1282,8 @@ private fun TabletCatalogLayout(
     crumbs: List<Crumb>,
     entries: List<CatalogDb.Entry>,
     entriesLoading: Boolean,
+    virtualView: Boolean,
+    virtualRoots: List<CatalogDb.VirtualFolder>,
     masterWidth: Dp,
     compactHeight: Boolean,
     onSearch: () -> Unit,
@@ -1292,6 +1295,8 @@ private fun TabletCatalogLayout(
     onPath: (Int) -> Unit,
     onUp: () -> Unit,
     onEntry: (CatalogDb.Entry) -> Unit,
+    onVirtualView: (Boolean) -> Unit,
+    onVirtualFolder: (CatalogDb.VirtualFolder) -> Unit,
 ) {
     var menuOpen by remember { mutableStateOf(false) }
     var statusOpen by remember { mutableStateOf(false) }
@@ -1502,17 +1507,52 @@ private fun TabletCatalogLayout(
             ) {
                 val crumb = crumbs.lastOrNull()
                 if (crumb == null) {
-                    Text(
-                        "Select a volume",
-                        fontSize = 22.sp,
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier.semantics { heading() },
-                    )
-                    Text(
-                        "Choose a volume on the left to browse its folders " +
-                                "and files. Long-press a volume for its " +
-                                "catalog details.",
-                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilterChip(
+                            selected = !virtualView,
+                            onClick = { onVirtualView(false) },
+                            label = { Text("Volumes") },
+                        )
+                        FilterChip(
+                            selected = virtualView,
+                            onClick = { onVirtualView(true) },
+                            label = { Text("Virtual folders") },
+                        )
+                    }
+                    if (virtualView) {
+                        if (virtualRoots.isEmpty()) {
+                            Text("No virtual folders in this catalog.")
+                        }
+                        LazyColumn(
+                            Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            items(virtualRoots, key = { "virtual-${it.id}" }) { folder ->
+                                Card(
+                                    modifier = Modifier.fillMaxWidth()
+                                        .clickable { onVirtualFolder(folder) },
+                                ) {
+                                    Text(
+                                        "🗂  " + folder.name,
+                                        fontWeight = FontWeight.SemiBold,
+                                        modifier = Modifier.padding(12.dp),
+                                    )
+                                }
+                            }
+                        }
+                    } else {
+                        Text(
+                            "Select a volume",
+                            fontSize = 22.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.semantics { heading() },
+                        )
+                        Text(
+                            "Choose a volume on the left to browse its folders " +
+                                    "and files. Long-press a volume for its " +
+                                    "catalog details.",
+                        )
+                    }
                 } else {
                     if (compactHeight) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1543,7 +1583,11 @@ private fun TabletCatalogLayout(
                     } else {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             TextButton(onClick = onUp) {
-                                Text(if (crumbs.size > 1) "← Up" else "Volumes")
+                                Text(
+                                    if (crumbs.size > 1) "← Up"
+                                    else if (crumb is Crumb.Virtual) "Virtual folders"
+                                    else "Volumes"
+                                )
                             }
                             Spacer(Modifier.weight(1f))
                             Text(
@@ -1733,6 +1777,22 @@ private fun App(
     var crumbs by remember { mutableStateOf<List<Crumb>>(emptyList()) }
     var entries by remember { mutableStateOf<List<CatalogDb.Entry>>(emptyList()) }
     var entriesLoading by remember { mutableStateOf(false) }
+    // Virtual folder view: the catalog's second, user-made tree. The
+    // Volumes/Virtual toggle lives on the browse root; inside it the crumbs
+    // are Crumb.Virtual and listings come from VIRTUAL_PATHS/VIRTUAL_FILES.
+    var virtualView by remember { mutableStateOf(false) }
+    var virtualRoots by remember {
+        mutableStateOf<List<CatalogDb.VirtualFolder>>(emptyList())
+    }
+    val virtualEntriesCache = remember(handle) {
+        mutableMapOf<Long, List<CatalogDb.Entry>>()
+    }
+
+    fun setVirtualView(on: Boolean) {
+        virtualView = on
+        crumbs = emptyList()
+        entries = emptyList()
+    }
     // An attached catalog is read-only, so a listing cannot change. Cache
     // every visited folder (including its recursive sizes): going back must
     // not recompute the tree, and closing must do no listing work at all.
@@ -1741,6 +1801,22 @@ private fun App(
     }
     var fileInfo by remember { mutableStateOf<CatalogDb.Entry?>(null) }
     var fileAudio by remember { mutableStateOf<CatalogDb.AudioMetadata?>(null) }
+
+    // One tap on a listing row, shared by the phone and tablet layouts: a
+    // folder descends (virtual folders in virtual mode), a file opens info.
+    fun openEntry(entry: CatalogDb.Entry) {
+        if (!entry.isFolder) {
+            fileInfo = entry
+            return
+        }
+        when (val crumb = crumbs.lastOrNull()) {
+            is Crumb.Virtual ->
+                crumbs = crumbs + Crumb.Virtual(entry.virtualFolderId ?: entry.id, entry.name)
+            is Crumb.Volume -> crumbs = crumbs + Crumb.Folder(crumb.id, entry.id, entry.name)
+            is Crumb.Folder -> crumbs = crumbs + Crumb.Folder(crumb.volumeId, entry.id, entry.name)
+            null -> {}
+        }
+    }
 
     // cataloging state: the setup dialog, the running scan (a full-screen
     // level with progress + cancel) and its outcome screen. The open
@@ -1924,6 +2000,8 @@ private fun App(
     fun resetBrowse() {
         crumbs = emptyList()
         entries = emptyList()
+        virtualView = false
+        virtualRoots = emptyList()
         fileInfo = null
         fileAudio = null
         searchOpen = false
@@ -3000,11 +3078,12 @@ private fun App(
             entriesLoading = false
             return@LaunchedEffect
         }
-        val key = when (crumb) {
-            is Crumb.Volume -> crumb.id to crumb.rootId
-            is Crumb.Folder -> crumb.volumeId to crumb.id
+        val cached = when (crumb) {
+            is Crumb.Volume -> entriesCache[crumb.id to crumb.rootId]
+            is Crumb.Folder -> entriesCache[crumb.volumeId to crumb.id]
+            is Crumb.Virtual -> virtualEntriesCache[crumb.id]
         }
-        entriesCache[key]?.let { cached ->
+        if (cached != null) {
             entries = cached
             entriesLoading = false
             return@LaunchedEffect
@@ -3013,7 +3092,15 @@ private fun App(
         entries = emptyList()
         val loaded = try {
             withContext(CatalogDb.dispatcher) {
-                CatalogDb.entries(h, key.first, key.second, includeFolderSizes = showFolderSizes)
+                when (crumb) {
+                    is Crumb.Volume -> CatalogDb.entries(
+                        h, crumb.id, crumb.rootId, includeFolderSizes = showFolderSizes,
+                    )
+                    is Crumb.Folder -> CatalogDb.entries(
+                        h, crumb.volumeId, crumb.id, includeFolderSizes = showFolderSizes,
+                    )
+                    is Crumb.Virtual -> CatalogDb.virtualEntries(h, crumb.id)
+                }
             }
         } catch (e: CancellationException) {
             throw e
@@ -3023,8 +3110,29 @@ private fun App(
         }
         entriesLoading = false
         if (loaded != null) {
-            entriesCache[key] = loaded
+            when (crumb) {
+                is Crumb.Volume -> entriesCache[crumb.id to crumb.rootId] = loaded
+                is Crumb.Folder -> entriesCache[crumb.volumeId to crumb.id] = loaded
+                is Crumb.Virtual -> virtualEntriesCache[crumb.id] = loaded
+            }
             entries = loaded
+        }
+    }
+
+    // Virtual tree roots for the browse root's Virtual mode.
+    LaunchedEffect(handle, virtualView) {
+        val h = handle
+        if (h == null || !virtualView) {
+            virtualRoots = emptyList()
+            return@LaunchedEffect
+        }
+        virtualRoots = try {
+            withContext(CatalogDb.dispatcher) { CatalogDb.virtualFolders(h, null) }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            activity.runOnUiThread { status = "Virtual folders failed: ${e.message}" }
+            emptyList()
         }
     }
 
@@ -3234,6 +3342,8 @@ private fun App(
                     crumbs = crumbs,
                     entries = entries,
                     entriesLoading = entriesLoading,
+                    virtualView = virtualView,
+                    virtualRoots = virtualRoots,
                     masterWidth = masterWidth,
                     compactHeight = compactHeight,
                     onSearch = { searchOpen = true },
@@ -3247,17 +3357,9 @@ private fun App(
                     onVolumeUpdate = { openScanDialogForUpdate(it) },
                     onPath = { index -> crumbs = crumbs.take(index + 1) },
                     onUp = { crumbs = crumbs.dropLast(1) },
-                    onEntry = { entry ->
-                        if (entry.isFolder) {
-                            val volumeId = when (val crumb = crumbs.last()) {
-                                is Crumb.Volume -> crumb.id
-                                is Crumb.Folder -> crumb.volumeId
-                            }
-                            crumbs = crumbs + Crumb.Folder(volumeId, entry.id, entry.name)
-                        } else {
-                            fileInfo = entry
-                        }
-                    },
+                    onEntry = { entry -> openEntry(entry) },
+                    onVirtualView = { setVirtualView(it) },
+                    onVirtualFolder = { crumbs = listOf(Crumb.Virtual(it.id, it.name)) },
                 )
             } else if (handle == null || searchOpen || crumbs.isEmpty()) {
                 if (handle == null) {
@@ -3708,32 +3810,70 @@ private fun App(
                         )
                         StorageAccessWarning(hasAllFiles, catalogOpen = true)
 
-                        if (volumes.isEmpty()) {
-                            Text("This catalog has no volumes.")
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            FilterChip(
+                                selected = !virtualView,
+                                onClick = { setVirtualView(false) },
+                                label = { Text("Volumes") },
+                            )
+                            FilterChip(
+                                selected = virtualView,
+                                onClick = { setVirtualView(true) },
+                                label = { Text("Virtual folders") },
+                            )
                         }
 
-                        LazyColumn(
-                            modifier = Modifier.weight(1f),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            items(volumes) { v ->
-                                Card(
-                                    modifier = Modifier.fillMaxWidth().combinedClickable(
-                                        onClick = { openVolume(v) },
-                                        onLongClickLabel = "Volume details",
-                                        onLongClick = { phoneVolumeInfo = v },
-                                    ),
-                                ) {
-                                    Column(Modifier.padding(12.dp)) {
-                                        Text(v.name, fontWeight = FontWeight.Bold)
-                                        v.physicalPath?.let { Text(it, fontSize = 13.sp) }
-                                        VolumeDateRows(v, fontSize = 12.sp)
-                                        val spaceMeta = volumeSpaceLine(v)
-                                        if (spaceMeta.isNotEmpty()) {
-                                            Text(spaceMeta, fontSize = 12.sp)
+                        if (virtualView) {
+                            if (virtualRoots.isEmpty()) {
+                                Text("No virtual folders in this catalog.")
+                            }
+                            LazyColumn(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                items(virtualRoots, key = { "virtual-${it.id}" }) { folder ->
+                                    Card(
+                                        modifier = Modifier.fillMaxWidth().clickable {
+                                            crumbs = listOf(Crumb.Virtual(folder.id, folder.name))
+                                        },
+                                    ) {
+                                        Column(Modifier.padding(12.dp)) {
+                                            Text(
+                                                "🗂  " + folder.name,
+                                                fontWeight = FontWeight.Bold,
+                                            )
                                         }
-                                        v.description?.takeIf { it.isNotBlank() }?.let {
-                                            Text(it, fontSize = 12.sp)
+                                    }
+                                }
+                            }
+                        } else {
+                            if (volumes.isEmpty()) {
+                                Text("This catalog has no volumes.")
+                            }
+
+                            LazyColumn(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                items(volumes) { v ->
+                                    Card(
+                                        modifier = Modifier.fillMaxWidth().combinedClickable(
+                                            onClick = { openVolume(v) },
+                                            onLongClickLabel = "Volume details",
+                                            onLongClick = { phoneVolumeInfo = v },
+                                        ),
+                                    ) {
+                                        Column(Modifier.padding(12.dp)) {
+                                            Text(v.name, fontWeight = FontWeight.Bold)
+                                            v.physicalPath?.let { Text(it, fontSize = 13.sp) }
+                                            VolumeDateRows(v, fontSize = 12.sp)
+                                            val spaceMeta = volumeSpaceLine(v)
+                                            if (spaceMeta.isNotEmpty()) {
+                                                Text(spaceMeta, fontSize = 12.sp)
+                                            }
+                                            v.description?.takeIf { it.isNotBlank() }?.let {
+                                                Text(it, fontSize = 12.sp)
+                                            }
                                         }
                                     }
                                 }
@@ -3789,15 +3929,7 @@ private fun App(
                         items(entries) { e ->
                             Card(
                                 modifier = Modifier.fillMaxWidth().clickable {
-                                    if (e.isFolder) {
-                                        val volumeId = when (val c = crumbs.last()) {
-                                            is Crumb.Volume -> c.id
-                                            is Crumb.Folder -> c.volumeId
-                                        }
-                                        crumbs = crumbs + Crumb.Folder(volumeId, e.id, e.name)
-                                    } else {
-                                        fileInfo = e
-                                    }
+                                    openEntry(e)
                                 }
                             ) {
                                 Column(Modifier.padding(12.dp)) {
