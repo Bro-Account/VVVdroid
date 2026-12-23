@@ -579,6 +579,15 @@ object CatalogDb {
         ).firstOrNull()?.let(::virtualFolderOf)
     }
 
+    /** Stored description of one file, or null. */
+    fun fileDescription(session: CatalogSession, fileId: Long): String? {
+        requireCurrent(session)
+        return query(
+            session,
+            "SELECT FILE_DESCRIPTION FROM FILES WHERE FILE_ID = $fileId"
+        ).firstOrNull()?.get(0)
+    }
+
     private fun virtualFolderOf(row: List<String?>) = VirtualFolder(
         id = row[0]!!.toLong(),
         name = row[1].orEmpty(),

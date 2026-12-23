@@ -193,6 +193,16 @@ private data class AddTarget(
 
 private enum class AddKind { FILE, FOLDER, VOLUME }
 
+/** The description dialog: a file's or a volume's stored text. */
+private data class DescriptionEdit(
+    val kind: DescriptionKind,
+    val id: Long,
+    val title: String,
+    val initial: String,
+)
+
+private enum class DescriptionKind { FILE, VOLUME }
+
 /** What a search covers: everything, the current volume, or the current
  *  folder and its subtree. */
 private enum class SearchScope { ALL, VOLUME, FOLDER }
@@ -708,6 +718,7 @@ private fun VolumeDetailsDialog(
     onDismiss: () -> Unit,
     onUpdateVolume: () -> Unit,
     onAddToVirtual: () -> Unit,
+    onEditDescription: () -> Unit,
 ) {
     // Object counts are a full scan per volume, so they are loaded only
     // while this dialog is open, off the UI thread.
@@ -760,6 +771,7 @@ private fun VolumeDetailsDialog(
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 TextButton(onClick = onDismiss) { Text("Close") }
                 TextButton(onClick = onAddToVirtual) { Text("Add to virtual folder…") }
+                TextButton(onClick = onEditDescription) { Text("Edit description…") }
                 TextButton(onClick = onUpdateVolume) { Text("Update volume…") }
             }
         },
@@ -1313,6 +1325,53 @@ private fun VirtualFolderPickerDialog(
     )
 }
 
+/** Edits the stored description of one file or volume; an empty text
+ *  clears it. */
+@Composable
+private fun DescriptionEditDialog(
+    edit: DescriptionEdit,
+    onSave: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var text by remember(edit) { mutableStateOf(edit.initial) }
+    var focused by remember { mutableStateOf(false) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text(
+                if (edit.kind == DescriptionKind.FILE) "File description"
+                else "Volume description"
+            )
+        },
+        text = {
+            DialogBackHidesKeyboard(focused) { focused = false }
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    edit.title,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                OutlinedTextField(
+                    value = text,
+                    onValueChange = { text = it },
+                    label = { Text("Description") },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 96.dp)
+                        .onFocusChanged { focused = it.isFocused },
+                )
+                Text("An empty description clears the stored text.", fontSize = 12.sp)
+            }
+        },
+        confirmButton = {
+            Button(onClick = { onSave(text) }) { Text("Save") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        },
+    )
+}
+
 /** Full-screen scan progress: the current folder, running counts and
  *  Cancel (the scan rolls back and the read-only flag is restored). */
 @Composable
@@ -1479,6 +1538,7 @@ private fun TabletCatalogLayout(
     onVolume: (CatalogDb.Volume) -> Unit,
     onVolumeUpdate: (CatalogDb.Volume) -> Unit,
     onVolumeAddToVirtual: (CatalogDb.Volume) -> Unit,
+    onVolumeDescription: (CatalogDb.Volume) -> Unit,
     onPath: (Int) -> Unit,
     onUp: () -> Unit,
     onEntry: (CatalogDb.Entry) -> Unit,
@@ -1900,6 +1960,10 @@ private fun TabletCatalogLayout(
                 volumeInfo = null
                 onVolumeAddToVirtual(volume)
             },
+            onEditDescription = {
+                volumeInfo = null
+                onVolumeDescription(volume)
+            },
         )
     }
 }
@@ -2038,6 +2102,8 @@ private fun App(
     }
     var fileInfo by remember { mutableStateOf<CatalogDb.Entry?>(null) }
     var fileAudio by remember { mutableStateOf<CatalogDb.AudioMetadata?>(null) }
+    var fileDescription by remember { mutableStateOf<String?>(null) }
+    var descriptionEdit by remember { mutableStateOf<DescriptionEdit?>(null) }
 
     // One tap on a listing row, shared by the phone and tablet layouts: a
     // folder descends (virtual folders in virtual mode), a file opens info.
@@ -3162,6 +3228,28 @@ private fun App(
         }
     }
 
+    /** Stores (or clears, on blank) a file's or volume's description. */
+    fun saveDescription(edit: DescriptionEdit, text: String) {
+        descriptionEdit = null
+        val value = text.trimEnd().ifBlank { null }
+        runVirtualWrite(
+            BrowseRestore(virtualView, crumbs, notice = "Description saved.")
+        ) { h ->
+            val sql = when (edit.kind) {
+                DescriptionKind.FILE ->
+                    "UPDATE FILES SET FILE_DESCRIPTION = ? WHERE FILE_ID = ?"
+                DescriptionKind.VOLUME ->
+                    "UPDATE VOLUMES SET VOLUME_DESCRIPTION = ? WHERE VOLUME_ID = ?"
+            }
+            CatalogDb.executeUpdate(
+                h,
+                sql,
+                arrayOf(value, edit.id.toString()),
+                if (value == null) "ni" else "si",
+            )
+        }
+    }
+
     fun reopenAfterScan() {
         scanOutcome = null
         val server = scanServerTarget
@@ -3673,15 +3761,24 @@ private fun App(
         }
     }
 
-    // Audio tags are loaded only when an info dialog is open. A missing row
-    // is normal for non-audio files and for catalogs scanned without tags.
+    // Audio tags and the stored description are loaded only when an info
+    // dialog is open. A missing row is normal for non-audio files and for
+    // catalogs scanned without tags.
     val infoFileId = fileInfo?.id ?: searchHitInfo?.id
     LaunchedEffect(handle, infoFileId) {
         fileAudio = null
+        fileDescription = null
         val h = handle
         if (h == null || infoFileId == null) return@LaunchedEffect
         fileAudio = try {
             withContext(CatalogDb.dispatcher) { CatalogDb.audioMetadata(h, infoFileId) }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            null
+        }
+        fileDescription = try {
+            withContext(CatalogDb.dispatcher) { CatalogDb.fileDescription(h, infoFileId) }
         } catch (e: CancellationException) {
             throw e
         } catch (_: Throwable) {
@@ -3851,6 +3948,12 @@ private fun App(
                     onVolume = { openVolume(it) },
                     onVolumeUpdate = { openScanDialogForUpdate(it) },
                     onVolumeAddToVirtual = { addVolumeToVirtual(it) },
+                    onVolumeDescription = {
+                        descriptionEdit = DescriptionEdit(
+                            DescriptionKind.VOLUME, it.id, it.name,
+                            it.description.orEmpty(),
+                        )
+                    },
                     onPath = { index -> crumbs = crumbs.take(index + 1) },
                     onUp = { crumbs = crumbs.dropLast(1) },
                     onEntry = { entry -> openEntry(entry) },
@@ -4725,6 +4828,9 @@ private fun App(
                                     .joinToString(" / ") + " / " + f.name,
                                 fontSize = 12.sp,
                             )
+                            fileDescription?.takeIf { it.isNotBlank() }?.let {
+                                Text("Description: $it", fontSize = 12.sp)
+                            }
                             AudioMetadataRows(fileAudio)
                         }
                     },
@@ -4732,6 +4838,13 @@ private fun App(
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             TextButton(onClick = { searchHitInfo = null }) { Text("Close") }
                             if (handle != null) {
+                                TextButton(onClick = {
+                                    descriptionEdit = DescriptionEdit(
+                                        DescriptionKind.FILE, f.id, f.name,
+                                        fileDescription.orEmpty(),
+                                    )
+                                    searchHitInfo = null
+                                }) { Text("Edit description…") }
                                 TextButton(onClick = {
                                     addTarget = AddTarget(AddKind.FILE, f.id, label = f.name)
                                     searchHitInfo = null
@@ -4761,6 +4874,9 @@ private fun App(
                                         " / " + f.name,
                                 fontSize = 12.sp,
                             )
+                            fileDescription?.takeIf { it.isNotBlank() }?.let {
+                                Text("Description: $it", fontSize = 12.sp)
+                            }
                             AudioMetadataRows(fileAudio)
                         }
                     },
@@ -4768,6 +4884,13 @@ private fun App(
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             TextButton(onClick = { fileInfo = null }) { Text("Close") }
                             if (handle != null) {
+                                TextButton(onClick = {
+                                    descriptionEdit = DescriptionEdit(
+                                        DescriptionKind.FILE, f.id, f.name,
+                                        fileDescription.orEmpty(),
+                                    )
+                                    fileInfo = null
+                                }) { Text("Edit description…") }
                                 TextButton(onClick = {
                                     addTarget = AddTarget(AddKind.FILE, f.id, label = f.name)
                                     fileInfo = null
@@ -4823,7 +4946,7 @@ private fun App(
             virtualNotice?.let { notice ->
                 AlertDialog(
                     onDismissRequest = { virtualNotice = null },
-                    title = { Text("Virtual folders") },
+                    title = { Text("Catalog") },
                     text = { Text(notice) },
                     confirmButton = {
                         TextButton(onClick = { virtualNotice = null }) { Text("Close") }
@@ -4861,6 +4984,14 @@ private fun App(
                 )
             }
 
+            descriptionEdit?.let { edit ->
+                DescriptionEditDialog(
+                    edit = edit,
+                    onSave = { saveDescription(edit, it) },
+                    onDismiss = { descriptionEdit = null },
+                )
+            }
+
             // phone volume card long-press details, with the re-scan entry
             phoneVolumeInfo?.let { v ->
                 VolumeDetailsDialog(
@@ -4874,6 +5005,13 @@ private fun App(
                     onAddToVirtual = {
                         phoneVolumeInfo = null
                         addVolumeToVirtual(v)
+                    },
+                    onEditDescription = {
+                        phoneVolumeInfo = null
+                        descriptionEdit = DescriptionEdit(
+                            DescriptionKind.VOLUME, v.id, v.name,
+                            v.description.orEmpty(),
+                        )
                     },
                 )
             }
