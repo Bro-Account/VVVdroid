@@ -766,15 +766,13 @@ private fun VolumeDetailsDialog(
                     session != null -> Text("Counting objects…", fontSize = 12.sp)
                 }
                 volume.description?.takeIf { it.isNotBlank() }?.let { Text(it) }
+                TextButton(onClick = onUpdateVolume) { Text("Update volume…") }
+                TextButton(onClick = onAddToVirtual) { Text("Add to virtual folder…") }
+                TextButton(onClick = onEditDescription) { Text("Edit description…") }
             }
         },
         confirmButton = {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                TextButton(onClick = onDismiss) { Text("Close") }
-                TextButton(onClick = onAddToVirtual) { Text("Add to virtual folder…") }
-                TextButton(onClick = onEditDescription) { Text("Edit description…") }
-                TextButton(onClick = onUpdateVolume) { Text("Update volume…") }
-            }
+            TextButton(onClick = onDismiss) { Text("Close") }
         },
     )
 }
@@ -2233,6 +2231,15 @@ private fun App(
     }
     var showFolderSizes by rememberSaveable {
         mutableStateOf(settingsPrefs.getBoolean("folderSizes", true))
+    }
+    // Appearance: follow the system theme unless the user picked one.
+    var themeMode by rememberSaveable {
+        mutableStateOf(settingsPrefs.getString("theme", "system").orEmpty())
+    }
+    val darkTheme = when (themeMode) {
+        "light" -> false
+        "dark" -> true
+        else -> isSystemInDarkTheme()
     }
     var scanAudioMetadata by rememberSaveable {
         mutableStateOf(settingsPrefs.getBoolean("scanAudioMetadata", true))
@@ -3811,7 +3818,7 @@ private fun App(
     }
 
     MaterialTheme(
-        colorScheme = if (isSystemInDarkTheme()) darkColorScheme() else lightColorScheme(),
+        colorScheme = if (darkTheme) darkColorScheme() else lightColorScheme(),
     ) {
         // Surface provides LocalContentColor (onBackground), so plain Text
         // picks a readable colour in both light and dark themes.
@@ -3860,6 +3867,32 @@ private fun App(
                             fontWeight = FontWeight.Bold,
                             modifier = Modifier.semantics { heading() },
                         )
+                    }
+
+                    Text("Appearance", fontWeight = FontWeight.SemiBold)
+                    Card(modifier = Modifier.fillMaxWidth()) {
+                        Column(
+                            modifier = Modifier.padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text("Theme", fontWeight = FontWeight.SemiBold)
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                listOf(
+                                    "system" to "System",
+                                    "light" to "Light",
+                                    "dark" to "Dark",
+                                ).forEach { (value, label) ->
+                                    FilterChip(
+                                        selected = themeMode == value,
+                                        onClick = {
+                                            themeMode = value
+                                            settingsPrefs.edit { putString("theme", value) }
+                                        },
+                                        label = { Text(label) },
+                                    )
+                                }
+                            }
+                        }
                     }
 
                     Text("Display", fontWeight = FontWeight.SemiBold)
@@ -4856,11 +4889,6 @@ private fun App(
                                 Text("Description: $it", fontSize = 12.sp)
                             }
                             AudioMetadataRows(fileAudio)
-                        }
-                    },
-                    confirmButton = {
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            TextButton(onClick = { searchHitInfo = null }) { Text("Close") }
                             if (handle != null) {
                                 TextButton(onClick = {
                                     descriptionEdit = DescriptionEdit(
@@ -4875,6 +4903,9 @@ private fun App(
                                 }) { Text("Add to virtual folder…") }
                             }
                         }
+                    },
+                    confirmButton = {
+                        TextButton(onClick = { searchHitInfo = null }) { Text("Close") }
                     },
                 )
             }
@@ -4902,11 +4933,6 @@ private fun App(
                                 Text("Description: $it", fontSize = 12.sp)
                             }
                             AudioMetadataRows(fileAudio)
-                        }
-                    },
-                    confirmButton = {
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            TextButton(onClick = { fileInfo = null }) { Text("Close") }
                             if (handle != null) {
                                 TextButton(onClick = {
                                     descriptionEdit = DescriptionEdit(
@@ -4929,6 +4955,9 @@ private fun App(
                                 }) { Text("Remove from this folder") }
                             }
                         }
+                    },
+                    confirmButton = {
+                        TextButton(onClick = { fileInfo = null }) { Text("Close") }
                     },
                 )
             }
