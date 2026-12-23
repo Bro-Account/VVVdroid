@@ -865,6 +865,7 @@ object CatalogDb {
         after: SearchKey? = null,
         volumeId: Long? = null,
         folderPathId: Long? = null,
+        virtualFolderId: Long? = null,
     ): SearchPage {
         requireCurrent(session)
         val needle = term.trim().take(200)
@@ -885,14 +886,26 @@ object CatalogDb {
                     "(KIND > ${it.kind} OR (KIND = ${it.kind} AND ID > ${it.id}))))))"
         }
         // Scope: a folder means its whole subtree (a search that missed
-        // subfolders would surprise), a volume means every path it owns.
-        val scopeCte = if (folderPathId != null) {
-            "WITH RECURSIVE SUB (PATH_ID) AS (" +
-                    "SELECT PATH_ID FROM PATHS WHERE PATH_ID = $folderPathId " +
-                    "UNION ALL " +
-                    "SELECT P.PATH_ID FROM PATHS P JOIN SUB S ON P.FATHER_ID = S.PATH_ID" +
-                    ") "
-        } else ""
+        // subfolders would surprise), a volume means every path it owns. A
+        // virtual folder is its virtual subtree: entries are reached through
+        // VIRTUAL_FILES, so only file hits are produced there (the physical
+        // folder branch has no meaning inside a user-made tree).
+        val scopeCte = when {
+            folderPathId != null ->
+                "WITH RECURSIVE SUB (PATH_ID) AS (" +
+                        "SELECT PATH_ID FROM PATHS WHERE PATH_ID = $folderPathId " +
+                        "UNION ALL " +
+                        "SELECT P.PATH_ID FROM PATHS P JOIN SUB S ON P.FATHER_ID = S.PATH_ID" +
+                        ") "
+            virtualFolderId != null ->
+                "WITH RECURSIVE VSUB (PATH_ID) AS (" +
+                        "SELECT PATH_ID FROM VIRTUAL_PATHS WHERE PATH_ID = $virtualFolderId " +
+                        "UNION ALL " +
+                        "SELECT VP.PATH_ID FROM VIRTUAL_PATHS VP " +
+                        "JOIN VSUB VS ON VP.FATHER_ID = VS.PATH_ID" +
+                        ") "
+            else -> ""
+        }
         // The folder's volume lets a scoped plan drive from the volume index;
         // every subtree path is in that volume anyway.
         val folderVolumeId = if (folderPathId != null) {
@@ -902,10 +915,15 @@ object CatalogDb {
             ).firstOrNull()?.get(0)?.toLongOrNull()
         } else null
         val scoped = volumeId != null || folderPathId != null
-        val fileFrom = if (scoped) {
-            "FROM FILES F JOIN PATHS P ON P.PATH_ID = F.PATH_ID "
-        } else "FROM FILES F "
+        val fileFrom = when {
+            virtualFolderId != null ->
+                "FROM VIRTUAL_FILES VF JOIN FILES F ON VF.PHYSICAL_FILE_ID = F.FILE_ID "
+            scoped -> "FROM FILES F JOIN PATHS P ON P.PATH_ID = F.PATH_ID "
+            else -> "FROM FILES F "
+        }
         val fileScope = when {
+            virtualFolderId != null ->
+                "AND VF.VIRTUAL_PATH_ID IN (SELECT PATH_ID FROM VSUB) "
             folderPathId != null -> "AND P.PATH_ID IN (SELECT PATH_ID FROM SUB) " +
                     (folderVolumeId?.let { "AND P.VOLUME_ID = $it " } ?: "")
             volumeId != null -> "AND P.VOLUME_ID = $volumeId "
@@ -919,7 +937,8 @@ object CatalogDb {
         // CONTAINS cannot use the name index, so a scoped search scans from
         // PATHS (volume index) and probes FILES by path instead of reading
         // every file and filtering afterwards. The optimizer does not pick
-        // this by itself (it scans FILES in all scoped tests).
+        // this by itself (it scans FILES in all scoped tests). The virtual
+        // scope is already driven by VIRTUAL_FILES' own indexes.
         val filePlan = if (mode == SearchMode.CONTAINS && scoped) {
             " PLAN JOIN (P INDEX (FK_PATHS_VOLUMES), F INDEX (FK_FILES_PATHS))"
         } else ""
@@ -945,6 +964,20 @@ object CatalogDb {
         // afterwards instead of joining VOLUMES into the scan: a per-row
         // volume join cost about a third of the query time on a test
         // catalog.
+        //
+        // In the virtual scope the same file can be reached through several
+        // folders of the subtree, so its rows are DISTINCT; the physical
+        // folder branch is left out (only file hits make sense there).
+        val fileSelect = if (virtualFolderId != null) "SELECT DISTINCT " else "SELECT "
+        val folderBranch = if (virtualFolderId != null) "" else
+            "UNION ALL " +
+                    "SELECT P.PATH_ID AS ID, P.PATH_NAME AS NAME, " +
+                    "CAST(NULL AS BIGINT) AS SIZE, CAST(NULL AS TIMESTAMP) AS DT, " +
+                    "CAST(NULL AS VARCHAR(10)) AS EXT, P.PATH_ID AS PATH_ID, 1 AS KIND, " +
+                    "P.FATHER_ID AS LOC_ID, CAST(NULL AS BIGINT) AS FILE_PATH_ID " +
+                    "FROM PATHS P " +
+                    "WHERE P.FATHER_ID IS NOT NULL " +
+                    "AND ${matchOf("P.PATH_NAME")} $folderScope"
         val rows = query(
             session,
             scopeCte +
@@ -952,20 +985,13 @@ object CatalogDb {
                     "CAST(NAME AS VARCHAR(1000)), CAST(SIZE AS VARCHAR(20)), " +
                     "CAST(DT AS VARCHAR(32)), EXT, CAST(PATH_ID AS VARCHAR(20)), " +
                     "CAST(KIND AS VARCHAR(4)), UPPER(NAME), CAST(LOC_ID AS VARCHAR(20)) FROM (" +
-                    "SELECT F.FILE_ID AS ID, F.FILE_NAME AS NAME, F.FILE_SIZE AS SIZE, " +
+                    fileSelect + "F.FILE_ID AS ID, F.FILE_NAME AS NAME, F.FILE_SIZE AS SIZE, " +
                     "F.FILE_DATETIME AS DT, F.FILE_EXT AS EXT, F.PATH_ID AS PATH_ID, " +
                     "0 AS KIND, F.PATH_ID AS LOC_ID, F.PATH_FILE_ID AS FILE_PATH_ID " +
                     fileFrom +
                     "WHERE $fileRows ${matchOf("F.FILE_NAME")} $fileScope" +
                     filePlan +
-                    "UNION ALL " +
-                    "SELECT P.PATH_ID AS ID, P.PATH_NAME AS NAME, " +
-                    "CAST(NULL AS BIGINT) AS SIZE, CAST(NULL AS TIMESTAMP) AS DT, " +
-                    "CAST(NULL AS VARCHAR(10)) AS EXT, P.PATH_ID AS PATH_ID, 1 AS KIND, " +
-                    "P.FATHER_ID AS LOC_ID, CAST(NULL AS BIGINT) AS FILE_PATH_ID " +
-                    "FROM PATHS P " +
-                    "WHERE P.FATHER_ID IS NOT NULL " +
-                    "AND ${matchOf("P.PATH_NAME")} $folderScope" +
+                    folderBranch +
                     ") Q " +
                     outerWhere +
                     "ORDER BY LOC_ID, UPPER(NAME), KIND, ID"

@@ -203,9 +203,9 @@ private data class DescriptionEdit(
 
 private enum class DescriptionKind { FILE, VOLUME }
 
-/** What a search covers: everything, the current volume, or the current
- *  folder and its subtree. */
-private enum class SearchScope { ALL, VOLUME, FOLDER }
+/** What a search covers: everything, the current volume, the current
+ *  folder and its subtree, or the current virtual folder's subtree. */
+private enum class SearchScope { ALL, VOLUME, FOLDER, VIRTUAL }
 
 /** The inputs of one executed search. The chips and the text field can
  *  change afterwards without re-running anything, so the results, paging
@@ -217,6 +217,7 @@ private data class SearchRun(
     val scope: SearchScope,
     val volumeId: Long?,
     val folderId: Long?,
+    val virtualFolderId: Long? = null,
 )
 
 /** A catalog a provider exposes only as a stream (no resolvable path); it has
@@ -2186,8 +2187,10 @@ private fun App(
     // applies falls back to all volumes instead of searching the wrong tree.
     val scopeVolume = crumbs.firstOrNull { it is Crumb.Volume } as? Crumb.Volume
     val scopeFolder = crumbs.lastOrNull() as? Crumb.Folder
+    val scopeVirtual = crumbs.lastOrNull() as? Crumb.Virtual
     val effectiveScope = when {
         searchScope == SearchScope.FOLDER && scopeFolder != null -> SearchScope.FOLDER
+        searchScope == SearchScope.VIRTUAL && scopeVirtual != null -> SearchScope.VIRTUAL
         searchScope == SearchScope.VOLUME && scopeVolume != null -> SearchScope.VOLUME
         else -> SearchScope.ALL
     }
@@ -2204,6 +2207,7 @@ private fun App(
         scope = effectiveScope,
         volumeId = if (effectiveScope == SearchScope.VOLUME) scopeVolume?.id else null,
         folderId = if (effectiveScope == SearchScope.FOLDER) scopeFolder?.id else null,
+        virtualFolderId = if (effectiveScope == SearchScope.VIRTUAL) scopeVirtual?.id else null,
     )
 
     // Long scans and searches keep the display on: when the device sleeps
@@ -2350,7 +2354,7 @@ private fun App(
                 withContext(CatalogDb.dispatcher) {
                     CatalogDb.search(
                         h, run.term, SEARCH_LIMIT, run.mode, after,
-                        run.volumeId, run.folderId,
+                        run.volumeId, run.folderId, run.virtualFolderId,
                     )
                 }
             } catch (e: CancellationException) {
@@ -3739,7 +3743,7 @@ private fun App(
             withContext(CatalogDb.dispatcher) {
                 CatalogDb.search(
                     h, run.term, SEARCH_LIMIT, run.mode, null,
-                    run.volumeId, run.folderId,
+                    run.volumeId, run.folderId, run.virtualFolderId,
                 )
             }
         } catch (e: CancellationException) {
@@ -4215,6 +4219,13 @@ private fun App(
                                     label = { Text("Folder: ${fol.title}") },
                                 )
                             }
+                            scopeVirtual?.let { vir ->
+                                FilterChip(
+                                    selected = effectiveScope == SearchScope.VIRTUAL,
+                                    onClick = { searchScope = SearchScope.VIRTUAL },
+                                    label = { Text("Virtual folder: ${vir.title}") },
+                                )
+                            }
                         }
 
                         if (searchDirty && searchRun != null && !searchLoading) {
@@ -4236,11 +4247,20 @@ private fun App(
                             CatalogDb.SearchMode.EXACT -> "is exactly"
                             else -> "contains"
                         }
-                        fun scopeWord(scope: SearchScope, volumeId: Long?, folderId: Long?): String =
+                        fun scopeWord(
+                            scope: SearchScope,
+                            volumeId: Long?,
+                            folderId: Long?,
+                            virtualFolderId: Long?,
+                        ): String =
                             when {
                                 scope == SearchScope.FOLDER && folderId != null ->
                                     scopeFolder?.takeIf { it.id == folderId }
                                         ?.let { "folder ${it.title}" } ?: "the selected folder"
+                                scope == SearchScope.VIRTUAL && virtualFolderId != null ->
+                                    scopeVirtual?.takeIf { it.id == virtualFolderId }
+                                        ?.let { "virtual folder ${it.title}" }
+                                        ?: "the selected virtual folder"
                                 scope == SearchScope.VOLUME && volumeId != null ->
                                     scopeVolume?.takeIf { it.id == volumeId }
                                         ?.let { "volume ${it.title}" } ?: "the selected volume"
@@ -4253,6 +4273,7 @@ private fun App(
                                             pendingRun.scope,
                                             pendingRun.volumeId,
                                             pendingRun.folderId,
+                                            pendingRun.virtualFolderId,
                                         ) + ".",
                                 fontSize = 13.sp,
                             )
@@ -4261,7 +4282,10 @@ private fun App(
                             )
                             searchHits.isEmpty() -> Text(
                                 "No file or folder name $modeWord \"$term\" in " +
-                                        scopeWord(run.scope, run.volumeId, run.folderId) + ".",
+                                        scopeWord(
+                                            run.scope, run.volumeId, run.folderId,
+                                            run.virtualFolderId,
+                                        ) + ".",
                             )
                             else -> {
                                 // Paging control stays above the list: a
