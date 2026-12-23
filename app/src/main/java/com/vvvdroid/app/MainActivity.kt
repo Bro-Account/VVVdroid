@@ -174,6 +174,25 @@ private data class VirtualEdit(
     val siblingNames: Collection<String>,
 )
 
+/** Where the browser returns to after a catalog write reopens it, with an
+ *  optional notice to show once the catalog is back. */
+private data class BrowseRestore(
+    val virtual: Boolean,
+    val crumbs: List<Crumb>,
+    val notice: String? = null,
+)
+
+/** What "Add to virtual folder…" will add: a physical file, a physical
+ *  folder (PATH_ID), or a whole volume (with its root PATH_ID). */
+private data class AddTarget(
+    val kind: AddKind,
+    val id: Long,
+    val rootPathId: Long = -1,
+    val label: String,
+)
+
+private enum class AddKind { FILE, FOLDER, VOLUME }
+
 /** What a search covers: everything, the current volume, or the current
  *  folder and its subtree. */
 private enum class SearchScope { ALL, VOLUME, FOLDER }
@@ -688,6 +707,7 @@ private fun VolumeDetailsDialog(
     session: CatalogDb.CatalogSession?,
     onDismiss: () -> Unit,
     onUpdateVolume: () -> Unit,
+    onAddToVirtual: () -> Unit,
 ) {
     // Object counts are a full scan per volume, so they are loaded only
     // while this dialog is open, off the UI thread.
@@ -739,6 +759,7 @@ private fun VolumeDetailsDialog(
         confirmButton = {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 TextButton(onClick = onDismiss) { Text("Close") }
+                TextButton(onClick = onAddToVirtual) { Text("Add to virtual folder…") }
                 TextButton(onClick = onUpdateVolume) { Text("Update volume…") }
             }
         },
@@ -1215,6 +1236,83 @@ private fun VirtualFolderEditDialog(
     )
 }
 
+/** Picks the target folder for a new virtual entry: walks the virtual tree;
+ *  the entry goes into the folder that is open in the dialog. */
+@Composable
+private fun VirtualFolderPickerDialog(
+    session: CatalogDb.CatalogSession,
+    itemLabel: String,
+    onPick: (Long) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var stack by remember { mutableStateOf<List<CatalogDb.VirtualFolder>>(emptyList()) }
+    var children by remember { mutableStateOf<List<CatalogDb.VirtualFolder>>(emptyList()) }
+    var loading by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(session, stack) {
+        loading = true
+        error = null
+        try {
+            children = withContext(CatalogDb.dispatcher) {
+                CatalogDb.virtualFolders(session, stack.lastOrNull()?.id)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            error = e.message
+            children = emptyList()
+        }
+        loading = false
+    }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Add to virtual folder") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(itemLabel, fontSize = 12.sp)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (stack.isNotEmpty()) {
+                        TextButton(onClick = { stack = stack.dropLast(1) }) { Text("← Up") }
+                    }
+                    Text(
+                        stack.joinToString(" / ") { it.name }.ifEmpty { "Virtual folders" },
+                        fontSize = 12.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                when {
+                    loading -> LinearProgressIndicator(Modifier.fillMaxWidth())
+                    error != null -> Text("Listing failed: $error", fontSize = 12.sp)
+                    children.isEmpty() -> Text("No subfolders here.", fontSize = 12.sp)
+                }
+                LazyColumn(
+                    modifier = Modifier.heightIn(max = 300.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    items(children, key = { it.id }) { child ->
+                        Card(
+                            modifier = Modifier.fillMaxWidth()
+                                .clickable { stack = stack + child },
+                        ) {
+                            Text("🗂  " + child.name, modifier = Modifier.padding(10.dp))
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                enabled = stack.isNotEmpty(),
+                onClick = { onPick(stack.last().id) },
+            ) { Text("Add here") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        },
+    )
+}
+
 /** Full-screen scan progress: the current folder, running counts and
  *  Cancel (the scan rolls back and the read-only flag is restored). */
 @Composable
@@ -1380,9 +1478,11 @@ private fun TabletCatalogLayout(
     onCatalogFolder: () -> Unit,
     onVolume: (CatalogDb.Volume) -> Unit,
     onVolumeUpdate: (CatalogDb.Volume) -> Unit,
+    onVolumeAddToVirtual: (CatalogDb.Volume) -> Unit,
     onPath: (Int) -> Unit,
     onUp: () -> Unit,
     onEntry: (CatalogDb.Entry) -> Unit,
+    onFolderLongPress: ((CatalogDb.Entry) -> Unit)?,
     onVirtualView: (Boolean) -> Unit,
     onVirtualFolder: (CatalogDb.VirtualFolder) -> Unit,
     onVirtualNewRoot: () -> Unit,
@@ -1734,7 +1834,17 @@ private fun TabletCatalogLayout(
                         ) {
                             items(entries, key = { "${it.isFolder}:${it.id}" }) { entry ->
                                 Card(
-                                    modifier = Modifier.fillMaxWidth().clickable { onEntry(entry) },
+                                    modifier = Modifier.fillMaxWidth().combinedClickable(
+                                        onClick = { onEntry(entry) },
+                                        onLongClickLabel = "Add to virtual folder",
+                                        onLongClick = if (entry.isFolder &&
+                                            onFolderLongPress != null
+                                        ) {
+                                            { onFolderLongPress(entry) }
+                                        } else {
+                                            null
+                                        },
+                                    ),
                                 ) {
                                     Column(Modifier.padding(12.dp)) {
                                         Text(
@@ -1785,6 +1895,10 @@ private fun TabletCatalogLayout(
             onUpdateVolume = {
                 volumeInfo = null
                 onVolumeUpdate(volume)
+            },
+            onAddToVirtual = {
+                volumeInfo = null
+                onVolumeAddToVirtual(volume)
             },
         )
     }
@@ -1905,7 +2019,11 @@ private fun App(
     var virtualDelete by remember { mutableStateOf<CatalogDb.VirtualFolder?>(null) }
     var virtualNotice by remember { mutableStateOf<String?>(null) }
     var virtualBusy by remember { mutableStateOf(false) }
-    var pendingVirtualRestore by remember { mutableStateOf<List<Crumb>?>(null) }
+    var pendingVirtualRestore by remember { mutableStateOf<BrowseRestore?>(null) }
+    // "Add to virtual folder…" target (picker open while non-null) and the
+    // virtual entry waiting for its removal confirmation.
+    var addTarget by remember { mutableStateOf<AddTarget?>(null) }
+    var removeEntry by remember { mutableStateOf<CatalogDb.Entry?>(null) }
 
     fun setVirtualView(on: Boolean) {
         virtualView = on
@@ -2802,13 +2920,13 @@ private fun App(
 
     /** Runs [edit] in one write transaction: the open session closes first
      *  (the read-write flip needs exclusive access), then the catalog opens
-     *  again and the virtual location in [restore] comes back. */
-    fun runVirtualWrite(restore: List<Crumb>, edit: (Long) -> Unit) {
+     *  again and the location in [restore] comes back. */
+    fun runVirtualWrite(restore: BrowseRestore, edit: (Long) -> Unit) {
         if (virtualBusy) return
         val server = serverConnection
         val path = server?.connectionString ?: dbPath
         if (openCopyPath != null) {
-            status = "This catalog is a temporary private copy - open the " +
+            virtualNotice = "This catalog is a temporary private copy - open the " +
                     "original catalog file to edit it."
             return
         }
@@ -2910,9 +3028,12 @@ private fun App(
             return
         }
         val restore = if (edit.renameId != null) {
-            crumbs.dropLast(1) + Crumb.Virtual(edit.renameId, name)
+            BrowseRestore(
+                virtual = true,
+                crumbs = crumbs.dropLast(1) + Crumb.Virtual(edit.renameId, name),
+            )
         } else {
-            crumbs
+            BrowseRestore(virtual = true, crumbs = crumbs)
         }
         virtualEdit = null
         val sql: String
@@ -2956,7 +3077,7 @@ private fun App(
     fun confirmVirtualDelete() {
         val target = virtualDelete ?: return
         virtualDelete = null
-        runVirtualWrite(crumbs.dropLast(1)) { h ->
+        runVirtualWrite(BrowseRestore(virtual = true, crumbs = crumbs.dropLast(1))) { h ->
             CatalogDb.executeUpdate(
                 h,
                 "EXECUTE BLOCK (ID BIGINT = ?) AS BEGIN " +
@@ -2964,6 +3085,80 @@ private fun App(
                 arrayOf(target.id.toString()),
                 "i",
             )
+        }
+    }
+
+    /** Adds a physical file, folder or volume to [virtualFolderId]. */
+    fun addToVirtualFolder(target: AddTarget, virtualFolderId: Long) {
+        addTarget = null
+        val restore = BrowseRestore(
+            virtual = virtualView,
+            crumbs = crumbs,
+            notice = "\"${target.label}\" was added to the virtual folder.",
+        )
+        runVirtualWrite(restore) { h ->
+            when (target.kind) {
+                AddKind.FILE -> CatalogDb.executeUpdate(
+                    h,
+                    "EXECUTE PROCEDURE SP_ADD_PHYSFILE_TO_VIRTUALPATH(?, ?)",
+                    arrayOf(target.id.toString(), virtualFolderId.toString()),
+                    "ii",
+                )
+                AddKind.FOLDER -> CatalogDb.executeUpdate(
+                    h,
+                    "EXECUTE PROCEDURE SP_APPEND_PHYSPTH_TO_VIRTUALPTH(?, ?)",
+                    arrayOf(target.id.toString(), virtualFolderId.toString()),
+                    "ii",
+                )
+                AddKind.VOLUME -> CatalogDb.executeUpdate(
+                    h,
+                    "EXECUTE PROCEDURE SP_ADD_VOLUME_TO_VIRTUALPATH(?, ?, ?)",
+                    arrayOf(
+                        target.id.toString(),
+                        target.rootPathId.toString(),
+                        virtualFolderId.toString(),
+                    ),
+                    "iii",
+                )
+            }
+        }
+    }
+
+    /** Removes one entry row from the open virtual folder. */
+    fun removeVirtualEntry(entry: CatalogDb.Entry) {
+        val virtualFileId = entry.virtualFileId ?: return
+        removeEntry = null
+        runVirtualWrite(
+            BrowseRestore(
+                virtual = true,
+                crumbs = crumbs,
+                notice = "\"${entry.name}\" was removed from the virtual folder.",
+            )
+        ) { h ->
+            CatalogDb.executeUpdate(
+                h,
+                "DELETE FROM VIRTUAL_FILES WHERE FILE_ID = ?",
+                arrayOf(virtualFileId.toString()),
+                "i",
+            )
+        }
+    }
+
+    /** Opens the folder picker for a volume after resolving its root PATH_ID. */
+    fun addVolumeToVirtual(volume: CatalogDb.Volume) {
+        val h = handle ?: return
+        scope.launch {
+            val root = try {
+                withContext(CatalogDb.dispatcher) { CatalogDb.rootPathId(h, volume.id) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                activity.runOnUiThread { virtualNotice = "Volume root unavailable: ${e.message}" }
+                return@launch
+            }
+            activity.runOnUiThread {
+                addTarget = AddTarget(AddKind.VOLUME, volume.id, root, volume.name)
+            }
         }
     }
 
@@ -3430,8 +3625,9 @@ private fun App(
         val restore = pendingVirtualRestore
         if (handle != null && restore != null) {
             pendingVirtualRestore = null
-            virtualView = true
-            crumbs = restore
+            virtualView = restore.virtual
+            crumbs = restore.crumbs
+            restore.notice?.let { virtualNotice = it }
         }
     }
 
@@ -3654,9 +3850,21 @@ private fun App(
                     onCatalogFolder = { openScanDialogForNew() },
                     onVolume = { openVolume(it) },
                     onVolumeUpdate = { openScanDialogForUpdate(it) },
+                    onVolumeAddToVirtual = { addVolumeToVirtual(it) },
                     onPath = { index -> crumbs = crumbs.take(index + 1) },
                     onUp = { crumbs = crumbs.dropLast(1) },
                     onEntry = { entry -> openEntry(entry) },
+                    onFolderLongPress = if (crumbs.lastOrNull() is Crumb.Volume ||
+                        crumbs.lastOrNull() is Crumb.Folder
+                    ) {
+                        { entry ->
+                            if (entry.isFolder) {
+                                addTarget = AddTarget(AddKind.FOLDER, entry.id, label = entry.name)
+                            }
+                        }
+                    } else {
+                        null
+                    },
                     onVirtualView = { setVirtualView(it) },
                     onVirtualFolder = { crumbs = listOf(Crumb.Virtual(it.id, it.name)) },
                     onVirtualNewRoot = { openVirtualCreate(null) },
@@ -4010,10 +4218,27 @@ private fun App(
                                         }
                                         Card(
                                             modifier = Modifier.fillMaxWidth()
-                                                .clickable {
-                                                    if (hit.isFolder) openSearchFolder(hit)
-                                                    else searchHitInfo = hit
-                                                },
+                                                .combinedClickable(
+                                                    onClick = {
+                                                        if (hit.isFolder) openSearchFolder(hit)
+                                                        else searchHitInfo = hit
+                                                    },
+                                                    onLongClickLabel = if (hit.isFolder) {
+                                                        "Add to virtual folder"
+                                                    } else {
+                                                        null
+                                                    },
+                                                    onLongClick = if (hit.isFolder) {
+                                                        {
+                                                            addTarget = AddTarget(
+                                                                AddKind.FOLDER, hit.id,
+                                                                label = hit.name,
+                                                            )
+                                                        }
+                                                    } else {
+                                                        null
+                                                    },
+                                                ),
                                         ) {
                                             Column(Modifier.padding(12.dp)) {
                                                 Text(
@@ -4251,10 +4476,26 @@ private fun App(
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         items(entries) { e ->
+                            val physical = crumbs.lastOrNull() is Crumb.Volume ||
+                                    crumbs.lastOrNull() is Crumb.Folder
                             Card(
-                                modifier = Modifier.fillMaxWidth().clickable {
-                                    openEntry(e)
-                                }
+                                modifier = Modifier.fillMaxWidth().combinedClickable(
+                                    onClick = { openEntry(e) },
+                                    onLongClickLabel = if (e.isFolder && physical) {
+                                        "Add to virtual folder"
+                                    } else {
+                                        null
+                                    },
+                                    onLongClick = if (e.isFolder && physical) {
+                                        {
+                                            addTarget = AddTarget(
+                                                AddKind.FOLDER, e.id, label = e.name,
+                                            )
+                                        }
+                                    } else {
+                                        null
+                                    },
+                                )
                             ) {
                                 Column(Modifier.padding(12.dp)) {
                                     Text(
@@ -4488,7 +4729,15 @@ private fun App(
                         }
                     },
                     confirmButton = {
-                        TextButton(onClick = { searchHitInfo = null }) { Text("Close") }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            TextButton(onClick = { searchHitInfo = null }) { Text("Close") }
+                            if (handle != null) {
+                                TextButton(onClick = {
+                                    addTarget = AddTarget(AddKind.FILE, f.id, label = f.name)
+                                    searchHitInfo = null
+                                }) { Text("Add to virtual folder…") }
+                            }
+                        }
                     },
                 )
             }
@@ -4516,7 +4765,23 @@ private fun App(
                         }
                     },
                     confirmButton = {
-                        TextButton(onClick = { fileInfo = null }) { Text("Close") }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            TextButton(onClick = { fileInfo = null }) { Text("Close") }
+                            if (handle != null) {
+                                TextButton(onClick = {
+                                    addTarget = AddTarget(AddKind.FILE, f.id, label = f.name)
+                                    fileInfo = null
+                                }) { Text("Add to virtual folder…") }
+                            }
+                            if (f.virtualFileId != null &&
+                                crumbs.lastOrNull() is Crumb.Virtual
+                            ) {
+                                TextButton(onClick = {
+                                    removeEntry = f
+                                    fileInfo = null
+                                }) { Text("Remove from this folder") }
+                            }
+                        }
                     },
                 )
             }
@@ -4566,6 +4831,36 @@ private fun App(
                 )
             }
 
+            addTarget?.let { target ->
+                handle?.let { h ->
+                    VirtualFolderPickerDialog(
+                        session = h,
+                        itemLabel = target.label,
+                        onPick = { addToVirtualFolder(target, it) },
+                        onDismiss = { addTarget = null },
+                    )
+                }
+            }
+
+            removeEntry?.let { entry ->
+                AlertDialog(
+                    onDismissRequest = { removeEntry = null },
+                    title = { Text("Remove from virtual folder?") },
+                    text = {
+                        Text(
+                            "\"${entry.name}\" is removed from this virtual folder. " +
+                                    "The cataloged file stays."
+                        )
+                    },
+                    confirmButton = {
+                        Button(onClick = { removeVirtualEntry(entry) }) { Text("Remove") }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { removeEntry = null }) { Text("Cancel") }
+                    },
+                )
+            }
+
             // phone volume card long-press details, with the re-scan entry
             phoneVolumeInfo?.let { v ->
                 VolumeDetailsDialog(
@@ -4575,6 +4870,10 @@ private fun App(
                     onUpdateVolume = {
                         phoneVolumeInfo = null
                         openScanDialogForUpdate(v)
+                    },
+                    onAddToVirtual = {
+                        phoneVolumeInfo = null
+                        addVolumeToVirtual(v)
                     },
                 )
             }
