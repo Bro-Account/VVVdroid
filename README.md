@@ -60,7 +60,7 @@ desktop app [eVVVolved](https://github.com/Bro-Account/eVVVolved).
 - Searches file names case-insensitively across all volumes (first 500 hits)
   and shows the volume and folder path of every result.
 - Uses the official Firebird 5 Android build
-  (`Firebird-5.0.4.1812-0-android-embedded.aar` from the FirebirdSQL
+  (`Firebird-5.0.5.2084-0-android-embedded.aar` from the FirebirdSQL
   releases) via a thin JNI bridge.
 
 ## Install

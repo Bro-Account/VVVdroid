@@ -93,7 +93,7 @@ android {
 
 dependencies {
     // Official Firebird 5 embedded Android build (fetched by scripts/fetch-firebird-android.ps1)
-    implementation(files("libs/Firebird-5.0.4.1812-0-android-embedded.aar"))
+    implementation(files("libs/Firebird-5.0.5.2084-0-android-embedded.aar"))
 
     implementation(platform("androidx.compose:compose-bom:2026.09.00"))
     implementation("androidx.activity:activity-compose:1.13.0")

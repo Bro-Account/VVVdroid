@@ -5,7 +5,7 @@
     patches it for use on Android shared storage.
 
 .DESCRIPTION
-    Fetches Firebird-5.0.4.1812-0-android-embedded.aar from the FirebirdSQL
+    Fetches Firebird-5.0.5.2084-0-android-embedded.aar from the FirebirdSQL
     GitHub release and applies one binary patch to libfbclient.so (arm64-v8a
     and x86_64): the engine locks the database file via flock(), which
     Android's FUSE (shared storage) rejects with ENOSYS, while fcntl POSIX
@@ -28,7 +28,7 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Version = '5.0.4.1812-0',
+    [string]$Version = '5.0.5.2084-0',
     [string]$SevenZip = ''
 )
 
@@ -36,7 +36,8 @@ $ErrorActionPreference = 'Stop'
 $RepoRoot = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 $LibsDir  = Join-Path (Join-Path $RepoRoot 'app') 'libs'
 $Name     = "Firebird-$Version-android-embedded.aar"
-$Url      = "https://github.com/FirebirdSQL/firebird/releases/download/v5.0.4/$Name"
+$firebirdTag  = 'v' + ($Version -replace '\.\d+-\d+$', '')
+$Url          = "https://github.com/FirebirdSQL/firebird/releases/download/$firebirdTag/$Name"
 
 # 7-Zip: the Windows default install path, otherwise whatever `7z` is on PATH
 # (Linux CI/macOS install p7zip from the distro).
